@@ -3,9 +3,9 @@
 # Usage: ./label-nodes.sh
 #
 # This script assigns roles to nodes:
-# - First node: role=main (for Traefik/ingress)
-# - Second node: role=mysql (for MySQL persistent storage)
-# - Remaining nodes: role=worker
+# - The node already labelled role=main keeps it (Traefik's volume and the NLB follow it);
+#   with none labelled, the first node by name becomes main
+# - Every other node: role=worker
 
 set -e
 
@@ -37,18 +37,15 @@ NODE_COUNT=${#NODE_ARRAY[@]}
 echo "Total nodes: $NODE_COUNT"
 echo ""
 
-# First node gets role=main (for Traefik/ingress - NLB points to this node)
-if [ $NODE_COUNT -ge 1 ]; then
-  MAIN_NODE=${NODE_ARRAY[0]}
-  echo "Labeling $MAIN_NODE with role=main..."
-  kubectl label nodes "$MAIN_NODE" role=main --overwrite
-fi
+CURRENT_MAIN=$(kubectl get nodes -l role=main --no-headers -o custom-columns=":metadata.name" | sort | head -1)
+MAIN_NODE=${CURRENT_MAIN:-${NODE_ARRAY[0]}}
 
-# All other nodes get role=worker
-for ((i=1; i<$NODE_COUNT; i++)); do
-  WORKER_NODE=${NODE_ARRAY[$i]}
-  echo "Labeling $WORKER_NODE with role=worker..."
-  kubectl label nodes "$WORKER_NODE" role=worker --overwrite
+for NODE in "${NODE_ARRAY[@]}"; do
+  ROLE=worker
+  [ "$NODE" = "$MAIN_NODE" ] && ROLE=main
+
+  echo "Labeling $NODE with role=$ROLE..."
+  kubectl label nodes "$NODE" role=$ROLE --overwrite
 done
 
 # Note: MySQL no longer needs a dedicated node label

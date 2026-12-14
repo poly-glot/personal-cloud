@@ -41,7 +41,7 @@ jobs:
       version_updated: ${{ steps.update.outputs.updated }}
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -78,7 +78,7 @@ jobs:
     if: ${{ !inputs.skip_infrastructure && always() && (needs.update-version-in-code.result == 'success' || needs.update-version-in-code.result == 'skipped') }}
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
@@ -87,14 +87,14 @@ jobs:
         run: git pull origin ${{ github.ref_name }}
 
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ secrets.INFRA_WIF_PROVIDER }}
           service_account: ${{ secrets.INFRA_GCP_SA_EMAIL }}
 
       - name: Load OCI tfstate creds from Secret Manager
         id: creds
-        uses: google-github-actions/get-secretmanager-secrets@v2
+        uses: google-github-actions/get-secretmanager-secrets@v3
         with:
           secrets: |-
             OCI_TF_AWS_KEY:firebase-cloud-491613/oci-tf-aws-access-key-id
@@ -106,7 +106,7 @@ jobs:
           echo "AWS_SECRET_ACCESS_KEY=${{ steps.creds.outputs.OCI_TF_AWS_SECRET }}" >> $GITHUB_ENV
 
       - name: Terraform Setup
-        uses: hashicorp/setup-terraform@v2
+        uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: 1.5.3
 
@@ -125,7 +125,7 @@ jobs:
     if: ${{ !inputs.skip_infrastructure }}
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configure Kubectl
         uses: oracle-actions/configure-kubectl-oke@v1.5.0
@@ -167,7 +167,7 @@ jobs:
     if: always() && (needs.wait-for-nodes.result == 'success' || inputs.skip_infrastructure)
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configure Kubectl
         uses: oracle-actions/configure-kubectl-oke@v1.5.0
@@ -205,7 +205,7 @@ jobs:
     needs: label-nodes
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configure Kubectl
         uses: oracle-actions/configure-kubectl-oke@v1.5.0
@@ -224,14 +224,14 @@ jobs:
     needs: deploy-storage-class
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configure Kubectl
         uses: oracle-actions/configure-kubectl-oke@v1.5.0
         with:
           cluster: ${{ secrets.OCI_OKE_CLUSTER_OCID }}
 
-      - uses: azure/setup-helm@v3
+      - uses: azure/setup-helm@v5
         with:
           version: 'v3.22.2'
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -261,17 +261,17 @@ jobs:
     needs: deploy-traefik
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ secrets.INFRA_WIF_PROVIDER }}
           service_account: ${{ secrets.INFRA_GCP_SA_EMAIL }}
 
       - name: Load OCI tfstate creds from Secret Manager
         id: creds
-        uses: google-github-actions/get-secretmanager-secrets@v2
+        uses: google-github-actions/get-secretmanager-secrets@v3
         with:
           secrets: |-
             OCI_TF_AWS_KEY:firebase-cloud-491613/oci-tf-aws-access-key-id
@@ -283,7 +283,7 @@ jobs:
           echo "AWS_SECRET_ACCESS_KEY=${{ steps.creds.outputs.OCI_TF_AWS_SECRET }}" >> $GITHUB_ENV
 
       - name: Terraform Setup
-        uses: hashicorp/setup-terraform@v2
+        uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: 1.5.3
 
@@ -305,7 +305,7 @@ jobs:
     needs: update-network-loadbalancer
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configure Kubectl
         uses: oracle-actions/configure-kubectl-oke@v1.5.0
