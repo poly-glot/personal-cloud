@@ -230,16 +230,16 @@ The user has two ACTIVE auth tokens (the maximum): `Docker Registry` (2023-09-14
 |---|---|---|
 | Cluster `ocirsecret` (all namespaces) and the ClusterSecret template | 2026 | Content fingerprints match `default/ocirsecret`, created 2026-04-26 07:56 |
 | Devbox Docker login (`/dev/shm/devbox-docker`) | 2026 | Fingerprint of the `lhr.ocir.io` auth matches the cluster secret |
-| `poly-glot/toolbox` CI (`cd.yaml`, `login-ocir`, repo secret `OCI_AUTH_TOKEN`) | **2023** | Secret last set 2026-02-24, before the 2026 token existed, and CD still logged in on 2026-11-10 |
-| `poly-glot/zig-directory` CI (same setup) | Unknown | Secret set 2026-05-31, when both tokens existed |
+| `poly-glot/toolbox` CI (`cd.yaml`, `login-ocir`, repo secret `OCI_AUTH_TOKEN`) | 2026 | Secret set from the devbox token on 2026-12-14; before that it held the 2023 token |
+| `poly-glot/zig-directory` CI (same setup) | 2026 | Secret set from the devbox token on 2026-12-14 |
 
 OCI does not show when a token was last used, and GitHub does not reveal secret values. So before deleting a token (for example, to make room when rotating):
 
-1. Set `OCI_AUTH_TOKEN` in toolbox and zig-directory to the token you keep.
+1. Set `OCI_AUTH_TOKEN` in toolbox and zig-directory to the token you keep (done 2026-12-14 for the 2026 token).
 2. Run each repo's `cd.yaml` and check that the "Log into OCIR" step passes.
 3. Search for other OCIR logins (`gh search code "ocir.io" --owner poly-glot`), then delete the token.
 
-Deleting the 2023 token now would break toolbox's image pushes.
+Until each repo's next `cd.yaml` run passes "Log into OCIR", keep the 2023 token.
 
 ```bash
 # OCI auth token (legacy, free, max 2 per user). Quota check:
