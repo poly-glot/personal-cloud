@@ -28,7 +28,6 @@ jobs:
       - uses: azure/setup-helm@v5
         with:
           version: 'v3.22.2'
-          token: ${{ secrets.GITHUB_TOKEN }} # only needed if version is 'latest'
         id: install
 
       - name: Apply StorageClass for Traefik persistence

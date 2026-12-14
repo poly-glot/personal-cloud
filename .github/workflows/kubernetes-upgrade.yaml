@@ -43,7 +43,6 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v5
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Update Kubernetes version in cluster.tf
         id: update
@@ -234,7 +233,6 @@ jobs:
       - uses: azure/setup-helm@v5
         with:
           version: 'v3.22.2'
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Deploy Traefik
         working-directory: ./terraform/02-traefik
