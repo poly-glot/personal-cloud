@@ -126,7 +126,7 @@ Gotchas seen on the Dec 2026 run:
 - **`--query 'opc-work-request-id'` on `delete-node` prints a JMESPath error (`^`), but the delete still happens.** Check the pool state before retrying.
 - `kube-dns-autoscaler` counts only schedulable nodes, so with two nodes cordoned CoreDNS drops to 1 replica. Check that it is back to 2 with a replica off the old main before draining it.
 - `ticketd` now has a `failover-controller`. Draining the leader's node promoted the replica, and the old leader rejoined as replica with LSNs converged. No manual `delete pod` was needed (contrast with the Sept note below), but still compare LSNs.
-- `clustersecret/ocirsecret` (SAP operator, `core.cs.sap.com`) has been `Error` since 2026-04-26 08:00, four minutes after the [ocirsecret recovery](#ocirsecret-recovery) created plain copies in default, toolbox and redis. The operator selects namespaces labelled `registry=oci` (toolbox, dmozdb), cannot create toolbox's because a plain one exists, and logs `secrets "ocirsecret" already exists` on every reconcile. **Its template still holds the 2023-09-14 "Docker Registry" auth token, not the 2026-04-26 one all four live copies use.** Pulls work today only because both tokens are still ACTIVE. The trap: OCI allows 2 auth tokens per user, so the next rotation will likely delete the 2023 token. If the operator then writes its template (for example after toolbox's plain copy is deleted, or for a newly labelled namespace), those pulls fail with `ImagePullBackOff` on the next node cycle. Fix by refreshing the template to the current token, or by retiring the ClusterSecret; see [ocirsecret recovery](#ocirsecret-recovery).
+- `clustersecret/ocirsecret` (SAP operator, `core.cs.sap.com`) was in `Error` from 2026-04-26 until 2026-12-14. The April recovery had hand-created a plain `toolbox/ocirsecret`, which the operator could not take over (`secrets "ocirsecret" already exists`), and its template still held the 2023-09-14 "Docker Registry" token. Fixed 2026-12-14: template refreshed to the 2026-04-26 token, the plain toolbox copy deleted, and the operator recreated it. The ClusterSecret is now `Ready` and owns toolbox and dmozdb (namespaces labelled `registry=oci`); default and redis keep plain copies. The 2023 token is no longer used by any live secret. Note: the CR's `kubectl.kubernetes.io/last-applied-configuration` annotation still contains the 2023 token, and `secrets/docker-registry.yaml` holds a `BASE64DATA` placeholder. Never `kubectl apply` that file as-is.
 
 ### Cycling nodes manually (the missing step)
 
@@ -242,14 +242,22 @@ kubectl create secret docker-registry ocirsecret \
   --docker-password="$TOKEN" \
   --namespace=default
 
-# Copy to every namespace pulling from OCIR
-for ns in toolbox dmozdb redis; do
-  kubectl delete secret ocirsecret -n "$ns" --ignore-not-found
-  kubectl get secret ocirsecret -n default -o yaml \
-    | sed "s/namespace: default/namespace: $ns/" \
-    | kubectl create -f -
-done
+# toolbox + dmozdb (labelled registry=oci) are owned by the ClusterSecret:
+# refresh its template from default. Never hand-create a copy there, or the
+# operator jams on "already exists" and its template goes stale.
+umask 077
+kubectl get secret ocirsecret -n default -o json | jq '{spec:{template:{data:.data}}}' > /tmp/csec-patch.json
+kubectl patch clustersecrets.core.cs.sap.com ocirsecret --type merge --patch-file /tmp/csec-patch.json && rm -f /tmp/csec-patch.json
+kubectl get clustersecrets.core.cs.sap.com ocirsecret -o jsonpath='{.status.state}'   # Ready
+
+# redis is not labelled: plain copy
+kubectl delete secret ocirsecret -n redis --ignore-not-found
+kubectl get secret ocirsecret -n default -o yaml \
+  | sed "s/namespace: default/namespace: redis/" \
+  | kubectl create -f -
 ```
+
+The operator does not watch Secret deletions and backs off after errors. If an operator-owned copy goes missing, nudge a reconcile with `kubectl annotate clustersecrets.core.cs.sap.com ocirsecret reconcile-trigger="$(date +%s)" --overwrite`, then remove the annotation with `reconcile-trigger-`.
 
 Long-term fix: switch OKE to **Instance Principal** auth for OCIR (no token rotation, no per-namespace copying). Requires a one-time IAM dynamic group + policy. Not done yet.
 
