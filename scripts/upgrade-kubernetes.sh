@@ -102,7 +102,7 @@ cd "$PROJECT_ROOT/terraform/02-traefik"
 helm repo add traefik https://traefik.github.io/charts 2>/dev/null || true
 helm repo update
 
-helm upgrade --install traefik traefik/traefik \
+helm upgrade --install traefik traefik/traefik --version 39.0.0 \
   --namespace kube-system --create-namespace -f values.yaml
 
 kubectl apply -f http-to-https-redirect.yaml
