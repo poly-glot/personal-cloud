@@ -128,7 +128,7 @@ Gotchas seen on the Dec 2026 run:
 - **`--query 'opc-work-request-id'` on `delete-node` prints a JMESPath error (`^`), but the delete still happens.** Check the pool state before retrying.
 - `kube-dns-autoscaler` counts only schedulable nodes, so with two nodes cordoned CoreDNS drops to 1 replica. Check that it is back to 2 with a replica off the old main before draining it.
 - `ticketd` now has a `failover-controller`. Draining the leader's node promoted the replica, and the old leader rejoined as replica with LSNs converged. No manual `delete pod` was needed (contrast with the Sept note below), but still compare LSNs.
-- `clustersecret/ocirsecret` (SAP operator, `core.cs.sap.com`) was in `Error` from 2026-04-26 until 2026-12-14. The April recovery had hand-created a plain `toolbox/ocirsecret`, which the operator could not take over (`secrets "ocirsecret" already exists`), and its template still held the 2023-09-14 "Docker Registry" token. Fixed 2026-12-14: template refreshed to the 2026-04-26 token, the plain toolbox copy deleted, and the operator recreated it. The ClusterSecret is now `Ready` and owns toolbox and dmozdb (namespaces labelled `registry=oci`); default and redis keep plain copies. The 2023 token is no longer used by any live secret. Note: the CR's `kubectl.kubernetes.io/last-applied-configuration` annotation still contains the 2023 token, and `secrets/docker-registry.yaml` holds a `BASE64DATA` placeholder. Never `kubectl apply` that file as-is.
+- `clustersecret/ocirsecret` (SAP operator, `core.cs.sap.com`) was in `Error` from 2026-04-26 until 2026-12-14. The April recovery had hand-created a plain `toolbox/ocirsecret`, which the operator could not take over (`secrets "ocirsecret" already exists`), and its template still held the 2023-09-14 "Docker Registry" token. Fixed 2026-12-14: template refreshed to the 2026-04-26 token, the plain toolbox copy deleted, and the operator recreated it. The ClusterSecret is now `Ready` and owns toolbox and dmozdb (namespaces labelled `registry=oci`); default and redis keep plain copies. No cluster secret uses the 2023 token any more, but it is **not** unused; see [Before deleting an OCI auth token](#before-deleting-an-oci-auth-token). Note: the CR's `kubectl.kubernetes.io/last-applied-configuration` annotation still contains the 2023 token, and `secrets/docker-registry.yaml` holds a `BASE64DATA` placeholder. Never `kubectl apply` that file as-is.
 
 ### Cycling nodes manually (the missing step)
 
@@ -221,6 +221,25 @@ Total: 30–60 min for a 2-node cluster, with ~5 min visible downtime per ingres
 ## ocirsecret recovery
 
 If ocirsecret is missing or stale, every fresh image pull from OCIR fails with `denied: Anonymous users are only allowed read access`.
+
+### Before deleting an OCI auth token
+
+The user has two ACTIVE auth tokens (the maximum): `Docker Registry` (2023-09-14) and `OCIR ocirsecret 2026-04-26`. As of 2026-12-14:
+
+| Consumer | Token | How we know |
+|---|---|---|
+| Cluster `ocirsecret` (all namespaces) and the ClusterSecret template | 2026 | Content fingerprints match `default/ocirsecret`, created 2026-04-26 07:56 |
+| Devbox Docker login (`/dev/shm/devbox-docker`) | 2026 | Fingerprint of the `lhr.ocir.io` auth matches the cluster secret |
+| `poly-glot/toolbox` CI (`cd.yaml`, `login-ocir`, repo secret `OCI_AUTH_TOKEN`) | **2023** | Secret last set 2026-02-24, before the 2026 token existed, and CD still logged in on 2026-11-10 |
+| `poly-glot/zig-directory` CI (same setup) | Unknown | Secret set 2026-05-31, when both tokens existed |
+
+OCI does not show when a token was last used, and GitHub does not reveal secret values. So before deleting a token (for example, to make room when rotating):
+
+1. Set `OCI_AUTH_TOKEN` in toolbox and zig-directory to the token you keep.
+2. Run each repo's `cd.yaml` and check that the "Log into OCIR" step passes.
+3. Search for other OCIR logins (`gh search code "ocir.io" --owner poly-glot`), then delete the token.
+
+Deleting the 2023 token now would break toolbox's image pushes.
 
 ```bash
 # OCI auth token (legacy, free, max 2 per user). Quota check:
