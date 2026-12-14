@@ -128,7 +128,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure Kubectl
-        uses: oracle-actions/configure-kubectl-oke@v1.3.2
+        uses: oracle-actions/configure-kubectl-oke@v1.5.0
         with:
           cluster: ${{ secrets.OCI_OKE_CLUSTER_OCID }}
 
@@ -170,7 +170,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure Kubectl
-        uses: oracle-actions/configure-kubectl-oke@v1.3.2
+        uses: oracle-actions/configure-kubectl-oke@v1.5.0
         with:
           cluster: ${{ secrets.OCI_OKE_CLUSTER_OCID }}
 
@@ -208,7 +208,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure Kubectl
-        uses: oracle-actions/configure-kubectl-oke@v1.3.2
+        uses: oracle-actions/configure-kubectl-oke@v1.5.0
         with:
           cluster: ${{ secrets.OCI_OKE_CLUSTER_OCID }}
 
@@ -227,7 +227,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure Kubectl
-        uses: oracle-actions/configure-kubectl-oke@v1.3.2
+        uses: oracle-actions/configure-kubectl-oke@v1.5.0
         with:
           cluster: ${{ secrets.OCI_OKE_CLUSTER_OCID }}
 
@@ -308,7 +308,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure Kubectl
-        uses: oracle-actions/configure-kubectl-oke@v1.3.2
+        uses: oracle-actions/configure-kubectl-oke@v1.5.0
         with:
           cluster: ${{ secrets.OCI_OKE_CLUSTER_OCID }}
 
