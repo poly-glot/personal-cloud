@@ -6,7 +6,7 @@ Things future-me (or future-Claude) needs to know that aren't visible from readi
 
 ## OKE Kubernetes upgrade runbook
 
-Use this whenever bumping the cluster's Kubernetes version. Verified working on the v1.34.1 → v1.34.2 upgrade in April 2026, which initially failed in 4 different ways before settling. Verified again on v1.35.2 → v1.36.1 on 2026-09-06 (which also moved node OS from Oracle Linux 8.10 to 9.8 — ~35 min wall clock, ~4 min ingress downtime).
+Use this whenever bumping the cluster's Kubernetes version. Verified working on the v1.34.1 → v1.34.2 upgrade in April 2026, which initially failed in 4 different ways before settling. Verified again on v1.35.2 → v1.36.1 on 2026-09-06 (which also moved node OS from Oracle Linux 8.10 to 9.8 — ~35 min wall clock, ~4 min ingress downtime). Verified again on v1.36.1 → v1.37.1 on 2026-12-14 with the surge cycle below (~17 min from workflow start to all pods Ready, Traefik back Running within ~2 min of its eviction; the exact ingress gap was not measured).
 
 **There is no LTS in Kubernetes or OKE.** OKE supports three minors on a rolling window; upgrades are one minor at a time (`oci ce cluster list --query 'data[*]."available-kubernetes-upgrades"'` shows the only options). Take the latest patch of the next minor.
 
@@ -70,7 +70,9 @@ gh workflow run kubernetes-upgrade.yaml --repo poly-glot/personal-cloud --ref ma
 
 **The workflow does NOT cycle existing nodes.** It updates the node pool template (kubernetes_version + image) but existing VMs keep running their old kubelet/image until replaced. The workflow's `wait-for-nodes` step only checks that nodes are Ready (which they will be — on the OLD version). After the workflow's "successful" completion, you may still see old kubelets via `kubectl get nodes`.
 
-**The workflow often reports overall `failure` even when the upgrade worked.** Observed May 2026: the `Wait for Node Pool to be Ready` job died at its "Configure Kubectl" step with `Unexpected HTTP response: 404` (a transient kubeconfig fetch on the runner), which then **skipped all downstream jobs** (Apply Node Labels, Deploy Traefik, Update NLB, Verify). The two jobs that matter — `Update Kubernetes Version in Code` and `Deploy Infrastructure Changes` — had already succeeded, so the control plane + node pool template were correctly on the new version. Check the *individual job* conclusions, not just the overall red X, then do the manual node-cycling below. Same 404 again in Sept 2026 — treat it as expected.
+**The workflow often reports overall `failure` even when the upgrade worked.** Observed May 2026: the `Wait for Node Pool to be Ready` job died at its "Configure Kubectl" step with `Unexpected HTTP response: 404` (a transient kubeconfig fetch on the runner), which then **skipped all downstream jobs** (Apply Node Labels, Deploy Traefik, Update NLB, Verify). The two jobs that matter — `Update Kubernetes Version in Code` and `Deploy Infrastructure Changes` — had already succeeded, so the control plane + node pool template were correctly on the new version. Check the *individual job* conclusions, not just the overall red X, then do the manual node-cycling below. Same 404 again in Sept 2026 and Dec 2026 (`oracle-actions/configure-kubectl-oke@v1.3.2` logs only `Unexpected HTTP response: 404`, no URL) — treat it as expected.
+
+**The jobs after "Deploy Infrastructure" have never run** (all three workflow runs since April 2026 stopped at the 404; `traefik.yaml` has no runs either). Traefik was last installed by hand on 2026-01-23 as chart `traefik-39.0.0` (app v3.6.7). The chart is now pinned to `--version 39.0.0` in the workflow, `traefik.yaml` and `scripts/upgrade-kubernetes.sh`: unpinned, a run that got past the 404 would have jumped to chart 43.x mid-upgrade. Upgrading Traefik is its own job: bump the pin deliberately. The labeler job, if it ever runs, makes the lexically lowest node name `main`, which may not be the node the NLB or Traefik is on.
 
 ### ⚠️ AD-pinning trap (this WILL bite you — it caused real downtime on the v1.34.2 → v1.35.2 cycle, May 2026)
 
@@ -102,6 +104,29 @@ oci ce node-pool update --node-pool-id "$NODE_POOL_ID" --placement-configs file:
 **Current state (left intentionally): `placement_configs` = AD-1 only.** This matches the AD-1-pinned volumes and makes node cycling reliable. It sacrifices AD-failure resilience — but the single-replica AD-1 volumes have no AD resilience anyway, so it's the honest config. To restore the 3-AD spread you'd re-run the CLI update with all three ADs, but expect OKE to immediately rebalance (cycling a node to AD-2/3 → Traefik breaks again). Don't restore casually.
 
 **After cycling, new nodes come up with NO `role` label** → label them (`10.0.1.X role=main` for the Traefik/Redis node, the other `role=worker`) or Traefik stays `Pending`.
+
+### Preferred: surge cycle (used 2026-12-14)
+
+**The workloads no longer fit on one node.** Dec 2026: non-DaemonSet requests were 1890m CPU / 9222 MiB against ~1650m / 8466 MiB free on one A1 node (1830m / 8650 MiB allocatable minus ~180m / 184 MiB of DaemonSets), mostly `dmozdb-0`'s 5 GiB. The delete-and-replace cycle below therefore leaves pods Pending for the 5–8 min replacement window. Re-check before each upgrade:
+
+```bash
+kubectl get pods -A -o json | jq '[.items[]|select(.status.phase=="Running")|select((.metadata.ownerReferences//[])|map(.kind)|index("DaemonSet")|not)|.spec.containers[].resources.requests]'
+```
+
+The surge cycle never runs on one node. The tenancy accepts a third A1 node (pay-as-you-go; costs pence for the ~15 min above the Always-Free 4 OCPU / 24 GB):
+
+1. `oci ce node-pool update --node-pool-id "$NODE_POOL_ID" --size 3 --force --wait-for-state SUCCEEDED`. New node A comes up on the new image in AD-1 (~2.5 min to Ready).
+2. Wait until `kubectl get csinode <A> -o jsonpath='{.spec.drivers[*].name}'` lists `blockvolume.csi.oraclecloud.com` before moving any PVC pod onto it.
+3. `kubectl label node <A> role=main --overwrite; kubectl label node <old main> role=worker --overwrite`, then `kubectl cordon <old worker> <old main>` so evicted pods don't land on the other old node.
+4. Drain the old worker (same flags as below), then `oci ce node-pool delete-node … --is-decrement-size false --force`. The pool stays at 3 and OKE creates node B. Wait for B Ready and CSI, then `kubectl label node <B> role=worker`.
+5. Drain the old main, `delete-node … --is-decrement-size true --force` (pool back to 2), then immediately `gh workflow run terraform-network-loadbalancer.yaml`. The deleted node is DELETING, not ACTIVE, by the time terraform reads the pool, so the NLB moves to a new node. Check with the backend-set list command below.
+
+Gotchas seen on the Dec 2026 run:
+
+- **`--query 'opc-work-request-id'` on `delete-node` prints a JMESPath error (`^`), but the delete still happens.** Check the pool state before retrying.
+- `kube-dns-autoscaler` counts only schedulable nodes, so with two nodes cordoned CoreDNS drops to 1 replica. Check that it is back to 2 with a replica off the old main before draining it.
+- `ticketd` now has a `failover-controller`. Draining the leader's node promoted the replica, and the old leader rejoined as replica with LSNs converged. No manual `delete pod` was needed (contrast with the Sept note below), but still compare LSNs.
+- `clustersecret/ocirsecret` (SAP operator, `core.cs.sap.com`) shows `Error: secrets "ocirsecret" already exists` for `toolbox` after its controller restarts. This predates the upgrade: the toolbox copy was created by hand in April. All namespace copies are present and it is harmless.
 
 ### Cycling nodes manually (the missing step)
 
