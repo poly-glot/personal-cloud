@@ -43,6 +43,7 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v5
         with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Update Kubernetes version in cluster.tf
         id: update
