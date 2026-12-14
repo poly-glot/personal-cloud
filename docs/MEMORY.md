@@ -128,7 +128,7 @@ Gotchas seen on the Dec 2026 run:
 - **`--query 'opc-work-request-id'` on `delete-node` prints a JMESPath error (`^`), but the delete still happens.** Check the pool state before retrying.
 - `kube-dns-autoscaler` counts only schedulable nodes, so with two nodes cordoned CoreDNS drops to 1 replica. Check that it is back to 2 with a replica off the old main before draining it.
 - `ticketd` now has a `failover-controller`. Draining the leader's node promoted the replica, and the old leader rejoined as replica with LSNs converged. No manual `delete pod` was needed (contrast with the Sept note below), but still compare LSNs.
-- `clustersecret/ocirsecret` (SAP operator, `core.cs.sap.com`) was in `Error` from 2026-04-26 until 2026-12-14. The April recovery had hand-created a plain `toolbox/ocirsecret`, which the operator could not take over (`secrets "ocirsecret" already exists`), and its template still held the 2023-09-14 "Docker Registry" token. Fixed 2026-12-14: template refreshed to the 2026-04-26 token, the plain toolbox copy deleted, and the operator recreated it. The ClusterSecret is now `Ready` and owns toolbox and dmozdb (namespaces labelled `registry=oci`); default and redis keep plain copies. No cluster secret uses the 2023 token any more, but it is **not** unused; see [Before deleting an OCI auth token](#before-deleting-an-oci-auth-token). Note: the CR's `kubectl.kubernetes.io/last-applied-configuration` annotation still contains the 2023 token, and `secrets/docker-registry.yaml` holds a `BASE64DATA` placeholder. Never `kubectl apply` that file as-is.
+- `clustersecret/ocirsecret` (SAP operator, `core.cs.sap.com`) was in `Error` from 2026-04-26 until 2026-12-14. toolbox's `cd.yaml` left a plain `toolbox/ocirsecret` that the operator could not take over (`secrets "ocirsecret" already exists`). Cause, found 2026-12-14: its `kubectl create namespace --dry-run | kubectl apply` dropped the `registry=oci` label (the namespace's last-applied config has it), so the operator deleted its copy, and the next line copied a plain one from default into the gap. Fixed in toolbox `4d4cad4` (copy removed) and `ae67270` (applies `deployment/base/namespace.yaml` instead); a deploy now leaves the secret untouched. zig-directory's `cd.yaml` has the same two lines for `dmozdb` and can still cause this. The ClusterSecret template also still held the 2023-09-14 "Docker Registry" token. Fixed 2026-12-14: template refreshed to the 2026-04-26 token, the plain toolbox copy deleted, and the operator recreated it. The ClusterSecret is now `Ready` and owns toolbox and dmozdb (namespaces labelled `registry=oci`); default and redis keep plain copies. No cluster secret uses the 2023 token any more, but it is **not** unused; see [Before deleting an OCI auth token](#before-deleting-an-oci-auth-token). Note: the CR's `kubectl.kubernetes.io/last-applied-configuration` annotation still contains the 2023 token, and `secrets/docker-registry.yaml` holds a `BASE64DATA` placeholder. Never `kubectl apply` that file as-is.
 
 ### Cycling nodes manually (the missing step)
 
@@ -230,7 +230,7 @@ The user has two ACTIVE auth tokens (the maximum): `Docker Registry` (2023-09-14
 |---|---|---|
 | Cluster `ocirsecret` (all namespaces) and the ClusterSecret template | 2026 | Content fingerprints match `default/ocirsecret`, created 2026-04-26 07:56 |
 | Devbox Docker login (`/dev/shm/devbox-docker`) | 2026 | Fingerprint of the `lhr.ocir.io` auth matches the cluster secret |
-| `poly-glot/toolbox` CI (`cd.yaml`, `login-ocir`, repo secret `OCI_AUTH_TOKEN`) | 2026 | Secret set from the devbox token on 2026-12-14; before that it held the 2023 token |
+| `poly-glot/toolbox` CI (`cd.yaml`, `login-ocir`, repo secret `OCI_AUTH_TOKEN`) | 2026 | Secret set from the devbox token on 2026-12-14 and proven by CD run 49281246474; before that it held the 2023 token |
 | `poly-glot/zig-directory` CI (same setup) | 2026 | Secret set from the devbox token on 2026-12-14; proven by rerunning PR run 49040315785 (build and push only, no deploy) |
 
 OCI does not show when a token was last used, and GitHub does not reveal secret values. So before deleting a token (for example, to make room when rotating):
@@ -239,7 +239,7 @@ OCI does not show when a token was last used, and GitHub does not reveal secret 
 2. Run each repo's `cd.yaml` and check that the "Log into OCIR" step passes.
 3. Search for other OCIR logins (`gh search code "ocir.io" --owner poly-glot`), then delete the token.
 
-Keep the 2023 token until toolbox's next `cd.yaml` run passes "Log into OCIR". Its last run is older than 30 days, so GitHub will not rerun it, and `cd.yaml` has no `workflow_dispatch`; a push to toolbox `main` is the only way to run it.
+Both repos are proven on the 2026 token, so the 2023 token can be deleted once the `gh search code` check in step 3 finds no other consumer.
 
 ```bash
 # OCI auth token (legacy, free, max 2 per user). Quota check:
