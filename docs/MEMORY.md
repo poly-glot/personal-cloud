@@ -231,7 +231,7 @@ The user has two ACTIVE auth tokens (the maximum): `Docker Registry` (2023-09-14
 | Cluster `ocirsecret` (all namespaces) and the ClusterSecret template | 2026 | Content fingerprints match `default/ocirsecret`, created 2026-04-26 07:56 |
 | Devbox Docker login (`/dev/shm/devbox-docker`) | 2026 | Fingerprint of the `lhr.ocir.io` auth matches the cluster secret |
 | `poly-glot/toolbox` CI (`cd.yaml`, `login-ocir`, repo secret `OCI_AUTH_TOKEN`) | 2026 | Secret set from the devbox token on 2026-12-14; before that it held the 2023 token |
-| `poly-glot/zig-directory` CI (same setup) | 2026 | Secret set from the devbox token on 2026-12-14 |
+| `poly-glot/zig-directory` CI (same setup) | 2026 | Secret set from the devbox token on 2026-12-14; proven by rerunning PR run 49040315785 (build and push only, no deploy) |
 
 OCI does not show when a token was last used, and GitHub does not reveal secret values. So before deleting a token (for example, to make room when rotating):
 
@@ -239,7 +239,7 @@ OCI does not show when a token was last used, and GitHub does not reveal secret 
 2. Run each repo's `cd.yaml` and check that the "Log into OCIR" step passes.
 3. Search for other OCIR logins (`gh search code "ocir.io" --owner poly-glot`), then delete the token.
 
-Until each repo's next `cd.yaml` run passes "Log into OCIR", keep the 2023 token.
+Keep the 2023 token until toolbox's next `cd.yaml` run passes "Log into OCIR". Its last run is older than 30 days, so GitHub will not rerun it, and `cd.yaml` has no `workflow_dispatch`; a push to toolbox `main` is the only way to run it.
 
 ```bash
 # OCI auth token (legacy, free, max 2 per user). Quota check:
