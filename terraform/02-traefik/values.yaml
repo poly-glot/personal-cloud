@@ -9,11 +9,10 @@ nodeSelector:
 # Persist ACME certificates to OCI Block Volume
 persistence:
   enabled: true
+  existingClaim: shared-data
   name: traefik-acme
-  accessMode: ReadWriteOnce
-  size: 50Gi
-  storageClass: oci-bv-traefik
   path: /data
+  subPath: traefik
 
 # Fix permissions on acme.json
 deployment:
@@ -28,6 +27,7 @@ deployment:
       volumeMounts:
         - name: traefik-acme
           mountPath: /data
+          subPath: traefik
 
 ports:
   traefik:

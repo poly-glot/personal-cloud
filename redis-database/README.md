@@ -2,12 +2,13 @@
 
 Single-master Redis with persistence (AOF + RDB) on OCI Kubernetes. 1Gi memory limit.
 
-The replica was removed to stay under the OCI Always Free 200 GB / 5-volume cap (each PVC provisions a 50 GB block volume). To re-introduce a replica, copy the master Deployment + a `redis-replica-data` PVC and add a `replica.conf` block to `redis-config.yaml`.
+Data lives in the `redis` folder of the shared volume (claim `shared-data`, applied from [`shared-storage/`](../shared-storage)). To add a replica, copy the master Deployment with `subPath: redis-replica` on the same claim and add a `replica.conf` block to `redis-config.yaml`.
 
 ## Prerequisites
 
 - `kubectl` configured with OCI kubeconfig
 - Traefik ingress controller with Let's Encrypt
+- The `shared-data` claim: create the `redis` namespace, then `kubectl apply -k shared-storage/`
 - DNS record for `redis.junaid.guru` pointing to your cluster
 
 ```bash
@@ -88,7 +89,6 @@ redis-master.redis.svc.cluster.local:6379
 
 ```bash
 kubectl delete -k redis-database/
-kubectl delete pvc redis-master-data -n redis
 ```
 
-Note: PVCs are not deleted by `kubectl delete -k` and must be removed manually to free the OCI Block Volume.
+This deletes the `redis` namespace, and the `shared-data` claim with it. The volume is `Retain`, so the data stays in its `redis` folder. To bind the claim again, clear the old UID with `kubectl patch pv shared-data-redis --type json -p '[{"op":"remove","path":"/spec/claimRef/uid"}]'`, recreate the namespace and apply `shared-storage/`.

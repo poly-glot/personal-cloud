@@ -82,6 +82,8 @@ cd terraform/02-traefik
 helm repo add traefik https://traefik.github.io/charts
 helm repo update
 
+kubectl apply -k ../../shared-storage
+
 helm upgrade --install traefik traefik/traefik \
 --namespace kube-system --create-namespace -f values.yaml
 

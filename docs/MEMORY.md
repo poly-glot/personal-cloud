@@ -50,9 +50,8 @@ Use this whenever bumping the cluster's Kubernetes version. Verified working on 
    If missing in any namespace pulling from OCIR, new pods on freshly-cycled nodes will hit `ImagePullBackOff` with `denied: Anonymous users…`. Recreate via the [ocirsecret recovery](#ocirsecret-recovery) section below.
 
 5. **Check single points of failure for stateful workloads**:
-   - Traefik PV (oci-bv-traefik SC, RWO Retain) — must reattach after node cycle. Pod will be Pending with FailedScheduling until OCI reattaches the volume + the new node has the `role=main` label.
-   - Redis master PVC (RWO) — same, but on `oci-bv` SC with Delete reclaim.
-   - Any other RWO PVCs.
+   - Traefik, Redis and both ticketd replicas keep their data on one volume, `junaid-shared-data` (see [Shared data volume](#shared-data-volume)). It attaches to one node at a time, so they all move together, and they stay Pending until OCI has moved the volume and the new node has the `role=main` label (Traefik).
+   - `kubectl get pvc -A` must list only the three `shared-data` claims. Any other claim is a volume of its own.
 
 6. **Sanity baseline**:
    ```bash
@@ -78,13 +77,13 @@ gh workflow run kubernetes-upgrade.yaml --repo poly-glot/personal-cloud --ref ma
 
 ### ⚠️ AD-pinning trap (this WILL bite you — it caused real downtime on the v1.34.2 → v1.35.2 cycle, May 2026)
 
-The RWO block volumes for **Traefik** (`oci-bv-traefik`, Retain) and **Redis master** (`oci-bv`) are **hard-pinned to `UK-LONDON-1-AD-1`** via PV `nodeAffinity` (`topology.kubernetes.io/zone In [UK-LONDON-1-AD-1]`). Verify with:
+The shared volume that holds the **Traefik**, **Redis** and **ticketd** data is **hard-pinned to `UK-LONDON-1-AD-1`** via PV `nodeAffinity` (`topology.kubernetes.io/zone In [UK-LONDON-1-AD-1]`). Verify with:
 
 ```bash
-kubectl get pv $(kubectl -n kube-system get pvc traefik -o jsonpath='{.spec.volumeName}') -o jsonpath='{.spec.nodeAffinity}'
+kubectl get pv shared-data-kube-system -o jsonpath='{.spec.nodeAffinity}'
 ```
 
-But the node pool's `placement_configs` span **AD-1, AD-2, AND AD-3** (terraform's `dynamic placement_configs for_each = local.azs`). So when you delete a node, **OKE can place the replacement in any AD**. If the node hosting Traefik/Redis (must be AD-1) gets replaced by a node in AD-2/AD-3, the pods go `Pending` forever with:
+But the node pool's `placement_configs` span **AD-1, AD-2, AND AD-3** (terraform's `dynamic placement_configs for_each = local.azs`). So when you delete a node, **OKE can place the replacement in any AD**. If the node hosting the stateful pods (must be AD-1) gets replaced by a node in AD-2/AD-3, the pods go `Pending` forever with:
 
 ```
 FailedScheduling: node(s) didn't match PersistentVolume's node affinity
@@ -103,7 +102,7 @@ oci ce node-pool update --node-pool-id "$NODE_POOL_ID" --placement-configs file:
 
 **Side effect to expect:** restricting placement to AD-1 makes OKE reconcile the *whole* pool into AD-1 — it will replace any existing AD-2/AD-3 node too. On the May 2026 cycle this collapsed a (AD-1 + AD-2) pair into two AD-1 nodes in one shot, which actually finished the upgrade faster but cost a brief Traefik outage while the new nodes came up unlabeled.
 
-**Current state (left intentionally): `placement_configs` = AD-1 only.** This matches the AD-1-pinned volumes and makes node cycling reliable. It sacrifices AD-failure resilience — but the single-replica AD-1 volumes have no AD resilience anyway, so it's the honest config. To restore the 3-AD spread you'd re-run the CLI update with all three ADs, but expect OKE to immediately rebalance (cycling a node to AD-2/3 → Traefik breaks again). Don't restore casually.
+**Current state (left intentionally): `placement_configs` = AD-1 only.** This matches the AD-1-pinned volume and makes node cycling reliable. It sacrifices AD-failure resilience — but a single AD-1 volume has no AD resilience anyway, so it's the honest config. To restore the 3-AD spread you'd re-run the CLI update with all three ADs, but expect OKE to immediately rebalance (cycling a node to AD-2/3 → Traefik breaks again). Don't restore casually.
 
 **After cycling, a new node comes up with NO `role` label** → label it `role=main` or Traefik stays `Pending`.
 
@@ -117,8 +116,8 @@ To replace the node, add the new one before removing the old one:
 2. Wait until `kubectl get csinode <A> -o jsonpath='{.spec.drivers[*].name}'` lists `blockvolume.csi.oraclecloud.com` before moving any PVC pod onto it.
 3. `kubectl label node <A> role=main --overwrite; kubectl label node <old> role=worker --overwrite; kubectl cordon <old>`.
 4. Move CoreDNS first. `kube-dns-autoscaler` counts only schedulable nodes, so it holds CoreDNS at 1 replica, possibly on the old node: delete that pod and wait for the new one on A.
-5. `kubectl -n ticketlist delete pod ticketd-1` if it is on the old node, wait for Ready and compare LSNs, so that A has a caught-up replica before the leader moves.
-6. Drain the old node (flags below). Wait until every pod is Ready.
+5. Drain the old node (flags below). Traefik, Redis and both ticketd replicas go down together: the shared volume detaches from the old node and attaches to A, and their pods wait in `ContainerCreating` until it has. Do not move `ticketd-1` ahead of the leader: it would sit on A waiting for a volume the old node still holds, and the leader would block writes without its standby. Expect every stateful service to be down for the whole move.
+6. Wait until every pod is Ready.
 7. `oci ce node-pool delete-node … --is-decrement-size true --force` (pool back to 1). As soon as the old node is DELETING, `gh workflow run terraform-network-loadbalancer.yaml`, then check with the backend-set list command below.
 8. Compare ticketd LSNs again (see [Verification](#verification)).
 
@@ -199,15 +198,62 @@ done
 kubectl get pods -A --no-headers | awk '$4!="Running"&&$4!="Completed"'
 ```
 
-**ticketd replica does not re-follow a restarted leader — restart it (bit us 2026-09-06).** `ticketlist/ticketd` runs with `TICKETD_SYNC_STANDBYS=1` and `ZIGSTORE_QUORUM_DEADLINE_MS=15000`. When the node hosting the leader (`ticketd-0`) is cycled, the replica (`ticketd-1`) logs `receiver session ended: error.ConnectionClosed — reconnecting` and then never reconnects to the *new* leader pod (stale IP for `ticketd-0.ticketd`). The leader then has no sync standby, so **every write blocks for the 15 s quorum deadline** while reads stay fast. The Cloud Run edge (`ticketlist-edge`) times out at 10 s → users see "internal error" on join-queue, its logs say `engine timeout after 10000ms`, `/api/cart/start` takes 10012 ms, `/healthz/` 503. Pods all look Running; the tell is the agents' `/status` LSNs diverging (`wget -qO- http://<pod-ip>:7001/status` → `durableLsn` leader 114 vs replica 98) and the watchdog's `lagLsn` climbing. Fix: `kubectl -n ticketlist delete pod ticketd-1` — it reboots, fetches a base backup from the current leader, and LSNs converge within seconds. Do this after any node cycle that moved `ticketd-0`. It happened again on 2026-12-31: `ticketd-1` had already moved to the new node, the drain then moved `ticketd-0`, which came back as leader, and the replica stayed at LSN 1931667 while the leader reached 1931670 until it was deleted. On 2026-12-14 the `failover-controller` promoted the replica instead and no delete was needed, so compare LSNs either way (read them twice, a few seconds apart). (Real fix belongs in the ticketd agent: re-resolve the leader on reconnect.)
+**ticketd replica does not re-follow a restarted leader — restart it (bit us 2026-09-06).** `ticketlist/ticketd` runs with `TICKETD_SYNC_STANDBYS=1` and `ZIGSTORE_QUORUM_DEADLINE_MS=15000`. When the node hosting the leader (`ticketd-0`) is cycled, the replica (`ticketd-1`) logs `receiver session ended: error.ConnectionClosed — reconnecting` and then never reconnects to the *new* leader pod (stale IP for `ticketd-0.ticketd`). The leader then has no sync standby, so **every write blocks for the 15 s quorum deadline** while reads stay fast. The Cloud Run edge (`ticketlist-edge`) times out at 10 s → users see "internal error" on join-queue, its logs say `engine timeout after 10000ms`, `/api/cart/start` takes 10012 ms, `/healthz/` 503. Pods all look Running; the tell is the agents' `/status` LSNs diverging (`wget -qO- http://<pod-ip>:7001/status` → `durableLsn` leader 114 vs replica 98) and the watchdog's `lagLsn` climbing. Fix: `kubectl -n ticketlist delete pod ticketd-1` — it reboots, fetches a base backup from the current leader, and LSNs converge within seconds. Do this after any node cycle that moved `ticketd-0`. It happened again on 2026-12-31: `ticketd-1` had already moved to the new node, the drain then moved `ticketd-0`, which came back as leader, and the replica stayed at LSN 1931667 while the leader reached 1931670 until it was deleted. Since the shared volume, both replicas restart together. In the drill on 2026-12-31 (all four stateful pods deleted at once) the replica restarted once while the leader booted, then converged without help. On 2026-12-14 the `failover-controller` promoted the replica instead and no delete was needed, so compare LSNs either way (read them twice, a few seconds apart). (Real fix belongs in the ticketd agent: re-resolve the leader on reconnect.)
 
 Fresh nodes show scary-looking transient events for the first ~2 minutes while daemonsets register: `FailedCreatePodSandBox … /run/flannel/subnet.env: no such file`, `CSINode … does not contain driver blockvolume.csi.oraclecloud.com`, and `FailedAttachVolume … device attribute /dev/oracleoci/oraclevdb is already in use` (two PVCs attaching at once). All self-heal. Don't act on them before the 3-minute mark.
 
 ### Estimated downtime
 
 - **Control plane upgrade**: ~5–10 min, no workload impact (kubelets keep talking to old API server which is rolling).
-- **Node replacement with the surge cycle**: the single Traefik replica has no HA, so expect ~2 min of ingress downtime while it moves and ~90 s more between deleting the old node and the NLB apply.
+- **Node replacement with the surge cycle**: the single Traefik replica has no HA, so expect ~2 min of ingress downtime while it moves (measured with one volume per workload; the shared volume moves in one detach and attach, not yet timed on a node change) and ~90 s more between deleting the old node and the NLB apply.
 - **NLB backend re-apply**: the workflow takes about a minute, and **all HTTP/HTTPS traffic is down between the old node's deletion and the apply**. Don't forget it.
+
+---
+
+## Shared data volume
+
+One 150 GB OCI volume holds the data of every stateful pod, one folder each. It replaced four 50 GB volumes on 2026-12-31.
+
+| Folder | Pod | Claim |
+|---|---|---|
+| `traefik` | `kube-system/traefik` | `kube-system/shared-data` |
+| `redis` | `redis/redis-master` | `redis/shared-data` |
+| `ticketd-0`, `ticketd-1` | `ticketlist/ticketd-0`, `ticketlist/ticketd-1` | `ticketlist/shared-data` |
+
+The volume is `junaid-shared-data`, `ocid1.volume.oc1.uk-london-1.abwgiljr2kc27d7wiodxp6mh5uo3wlhlqmvzbrfzs2b2sg2ndetu74pr2oqa`, created by hand and outside Terraform:
+
+```bash
+oci bv volume create --compartment-id "$TENANCY" --availability-domain gRyn:UK-LONDON-1-AD-1 \
+  --display-name junaid-shared-data --size-in-gbs 150 --vpus-per-gb 0 --wait-for-state AVAILABLE
+```
+
+**Growing it.** The claims have no StorageClass, so Kubernetes volume expansion is not available: grow the volume and the filesystem by hand. An OCI volume cannot be shrunk. These steps took it from 50 GB to 150 GB on 2026-12-31:
+
+1. Scale `traefik`, `redis-master` and `ticketd` to 0 and wait until `kubectl get volumeattachment` is empty.
+2. `oci bv volume update --volume-id <ocid> --size-in-gbs <size>` and wait for `AVAILABLE`.
+3. Change the size in `shared-storage/`. Check that all three PVs are `Retain`, delete the three PVCs and PVs by name, then `kubectl apply -k shared-storage`.
+4. Run a privileged pod that mounts `redis/shared-data` and run `resize2fs <device>` in it (the device is the one `/proc/mounts` shows for the mount). The volume is ext4 with no partition table, so it grows while mounted.
+5. Delete the pod and scale back: `traefik` 1, `redis-master` 1, `ticketd` 2.
+
+A claim cannot cross namespaces, so `shared-storage/` declares one PV and one PVC per namespace, and the three PVs carry the same `volumeHandle`. Kubernetes treats them as one disk: `kubectl get volumeattachment` shows a single attachment, named after whichever PV was used first. `kubectl apply -k shared-storage` needs the `redis` and `ticketlist` namespaces to exist. The ticketd side is in ticketlist-zigstore, `k8s/oke/kustomization.yaml`.
+
+**Rules**
+
+- **Every PV is `Retain`.** With `Delete`, removing one claim would destroy the data of all four pods.
+- **Every pod mounts with `subPath` or `subPathExpr`,** init containers included. Without it the pod sees, and can overwrite, everyone's data.
+- **Never set `fsGroup` on a pod that uses the volume.** The kubelet applies it to the whole disk, not to the folder, and changes the owner of everyone's files.
+- **A new folder is created `root:root 0755`.** A workload that does not run as root needs its folder prepared by a root init container or a helper pod. Traefik (uid 65532) relies on its `volume-permissions` init container, which creates `acme.json` and hands it over.
+- **One disk, shared fate.** A full disk, a lost volume or a slow neighbour hits all four pods. ticketd's two replicas protect against a crashed process, not against losing the disk. The volume has no backup policy, so nothing else holds a copy.
+- **One node only.** The volume attaches to one node at a time. A second node cannot run any of these pods while the first still does.
+- **To add a stateful pod:** pick a new folder name, mount `shared-data` with that `subPath`, and add a PV and PVC pair to `shared-storage/` if the namespace is new.
+
+**Performance.** The volume runs at 0 VPU (Lower Cost), which is 2 IOPS and 240 KB/s per GB: 300 IOPS and 36 MB/s for all four pods together. A 4 KB `fdatasync` in a ticketd pod took 29 ms (p50, 2026-12-31, when the volume was 50 GB) against the 1.7 to 2.1 ms ticketlist-zigstore records for its old 10 VPU volumes, so ticketd's write ceiling is far lower. The synthetic purchase journey, one buyer every five minutes, does not notice. A load test or a flash sale would. Raise the tier first; it is online and takes effect without restarting a pod:
+
+```bash
+oci bv volume update --volume-id ocid1.volume.oc1.uk-london-1.abwgiljr2kc27d7wiodxp6mh5uo3wlhlqmvzbrfzs2b2sg2ndetu74pr2oqa --vpus-per-gb 10
+```
+
+10 VPU (Balanced) gives 9,000 IOPS. It costs nothing while boot and block storage stay under 200 GB: see the billing note in [free-tier facts](#oci-free-tier-facts-that-bit-me). The PVs keep saying `vpusPerGB: "0"`, because a PV's volume source is immutable.
 
 ---
 
@@ -311,13 +357,14 @@ Stale MySQL admin creds live in GSM as `db-admin-user` / `db-admin-pass`. OCI tf
 ## OCI free-tier facts that bit me
 
 - **Block volume minimum**: 50 GB. Kubernetes PVCs requesting `1Gi` get a 50 GiB volume. Cannot shrink.
-- **Use `oci-bv-low-cost` (vpusPerGB: 0) for anything that isn't IOPS-hungry.** The default SC is `oci-bv` (10 VPU), which adds a "Block Volume - Performance Units" charge of ≈ £0.68/mo per 50 GB volume on top of ≈ £1.02 storage. Traefik and Redis have always run fine at 0 VPU. ticketd's two volumes are the only ones on 10 VPU, left there because its sync replication has a 15 s quorum deadline (measure write latency before moving them).
+- **Put new stateful data on the [shared volume](#shared-data-volume), not in a new claim.** Every claim on the default `oci-bv` class is another 50 GB volume at 10 VPU. Above the 200 GB allowance that costs ≈ £1.02/mo for storage plus ≈ £0.68/mo for "Block Volume - Performance Units".
+- **Performance units are free inside the 200 GB allowance.** In the December 2026 usage report the boot volume counted as "Block Volume - Free" ran at 10 VPU and had no performance-unit charge. Only volumes above the allowance were charged for them.
 - **A volume's VPU tier CAN be changed in place with the OCI CLI, without touching the PVC.** `oci bv volume update --volume-id <ocid from the PV's spec.csi.volumeHandle> --vpus-per-gb 10` is online (state goes PROVISIONING → AVAILABLE while attached and in use). The StorageClass on the PVC then no longer describes the real tier, so note it here. Done on 2026-10-27 for the dmozdb volume, since deleted.
-- **Changing a PVC's storage class needs a data migration** — the field is immutable and OCI has no in-place VPU change via CSI. StatefulSet `volumeClaimTemplates` don't pin a `storageClassName` here, so they inherit the default; the migration works by **pre-creating the PVC under the exact name the template would generate** (`<template>-<sts>-<ordinal>`, e.g. `data-dmozdb-0`), which the StatefulSet then adopts instead of creating its own. Procedure: scale sts to 0 → mount the old PVC in a busybox pod and `tar cf - -C /vol .` to local disk → verify the tar → delete the PVC (reclaim is Delete, the OCI volume is destroyed) → create the replacement PVC with `storageClassName: oci-bv-low-cost` → mount it in a helper pod and `tar xf -` the data back → scale sts to 1. Pin helper pods to the node with `nodeSelector: kubernetes.io/hostname` since the class is `WaitForFirstConsumer`.
+- **A PVC's storage class and a StatefulSet's `volumeClaimTemplates` are both immutable.** Moving data means: scale to 0, mount the old claim read-only and the new one in a root helper pod, `cp -a`, compare checksums, then start the workload on the new claim. A StatefulSet has to be deleted and recreated; its claims survive that when `persistentVolumeClaimRetentionPolicy` is `Retain`. Set the old PV to `Retain` before anything else, because the default classes delete the OCI volume with the claim.
 - **denokv's SQLite lives in the WAL.** `denokv.sqlite` is a 4 KB stub; the data is in `denokv.sqlite-wal` (~170 KB). Copy all three files (`.sqlite`, `-shm`, `-wal`) or a restore silently yields an empty database, and reading with `?immutable=1` reports `no such table: kv` because the WAL isn't replayed.
 - **Volume backup billing**: orphan backups from deleted boot volumes still cost ~$0.018/GB·mo on `unique-size-in-gbs`. The bronze policy backup naming `Auto-backup ... via policy: bronze` indicates auto-attached policy from console (not terraform). Check periodically.
 - **NLB**: Network Load Balancers are **free** — the August 2026 usage report shows £0 for NLB with three running all month (`junaid-nlb` on 80/443/3306/33060, plus `ticketlist/ticketd-read-nlb` and `ticketlist/ticketd-leader-nlb` auto-created by `Service type=LoadBalancer`). The earlier "$17/mo" note was wrong; that price is for the L7 Load Balancer, which we don't use.
-- **The only paid line item is block storage.** Verified via `oci usage-api usage-summary request-summarized-usages … --query-type COST --group-by '["resourceId","skuName"]'` for August 2026: total £6.84, all "Block Volume - Storage" + "Performance Units". Always Free covers 200 GB of boot + block combined; since 2026-12-31 the cluster holds 247 GB (one 47 GB OKE boot volume and four 50 GB PVs). Every further 50 GB Balanced PV costs ≈ £1.70/mo (£1.02 storage + £0.68 performance units). Note a PVC requesting 1Gi or 10Gi still gets a 50 GB volume (OCI minimum), so the bill counts 50 GB per claim regardless of what the manifest asks for. Compute (1 × A1.Flex 4 OCPU/24 GB = exactly the 4 OCPU/24 GB ceiling), MySQL.Free, the BASIC OKE cluster, object storage and VCNs all bill £0.
+- **The only paid line item is block storage.** Verified via `oci usage-api usage-summary request-summarized-usages … --query-type COST --group-by '["resourceId","skuName"]'` for August 2026: total £6.84, all "Block Volume - Storage" + "Performance Units". Always Free covers 200 GB of boot + block combined. The cluster holds 197 GB (one 47 GB OKE boot volume and the 150 GB shared volume), 3 GB under the allowance, so the volumes bill £0; volume backups are charged separately. A surge cycle adds a second 47 GB boot volume, which is billed for the minutes it exists. A PVC requesting 1Gi or 10Gi still gets a 50 GB volume (OCI minimum), so the bill counts 50 GB per provisioned claim regardless of what the manifest asks for. Compute (1 × A1.Flex 4 OCPU/24 GB = exactly the 4 OCPU/24 GB ceiling), MySQL.Free, the BASIC OKE cluster, object storage and VCNs all bill £0.
 - **NAT gateways**: free. Multiple stale gateways from old `oke-vcn-quick-*` VCNs are harmless cost-wise.
 - **OCI auth tokens**: 2 per user max. Check quota before generating.
 - **Customer Secret Keys** (S3-compat for OCI Object Storage): also 2 per user max. Used for terraform tfstate backend.

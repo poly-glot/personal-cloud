@@ -30,9 +30,9 @@ jobs:
           version: 'v3.22.2'
         id: install
 
-      - name: Apply StorageClass for Traefik persistence
+      - name: Apply shared storage
         run: |
-          kubectl apply -f terraform/02-traefik/storage-class.yaml
+          kubectl apply -k shared-storage
 
       - name: Run Helm to setup traefik
         run: |
