@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: shared-data-elasticsearch
+spec:
+  accessModes:
+    - ReadWriteOnce
+  capacity:
+    storage: 150Gi
+  claimRef:
+    name: shared-data
+    namespace: elasticsearch
+  csi:
+    driver: blockvolume.csi.oraclecloud.com
+    fsType: ext4
+    volumeAttributes:
+      attachment-type: ""
+      vpusPerGB: "0"
+    volumeHandle: ocid1.volume.oc1.uk-london-1.abwgiljr2kc27d7wiodxp6mh5uo3wlhlqmvzbrfzs2b2sg2ndetu74pr2oqa
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: topology.kubernetes.io/zone
+              operator: In
+              values:
+                - UK-LONDON-1-AD-1
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-data
+  namespace: elasticsearch
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 150Gi
+  storageClassName: ""
+  volumeMode: Filesystem
+  volumeName: shared-data-elasticsearch

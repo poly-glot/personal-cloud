@@ -214,6 +214,7 @@ jobs:
 
       - name: Apply shared volume and claims
         run: |
+          kubectl apply -f elasticsearch/namespace.yaml
           kubectl apply -k shared-storage
           kubectl get pv
 
@@ -296,6 +297,24 @@ jobs:
 
           echo "=== Network Load Balancer Updated ==="
           terraform output
+
+  deploy-elasticsearch:
+    name: Deploy Sablier and Elasticsearch
+    runs-on: ubuntu-latest
+    needs: deploy-traefik
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+
+      - name: Configure Kubectl
+        uses: oracle-actions/configure-kubectl-oke@v1.5.0
+        with:
+          cluster: ${{ secrets.OCI_OKE_CLUSTER_OCID }}
+
+      - name: Apply manifests
+        run: |
+          kubectl apply -k sablier
+          kubectl apply -k elasticsearch
 
   verify-deployment:
     name: Verify Deployment

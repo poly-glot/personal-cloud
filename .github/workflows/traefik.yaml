@@ -32,6 +32,7 @@ jobs:
 
       - name: Apply shared storage
         run: |
+          kubectl apply -f elasticsearch/namespace.yaml
           kubectl apply -k shared-storage
 
       - name: Run Helm to setup traefik
@@ -45,4 +46,8 @@ jobs:
           --namespace kube-system --create-namespace -f values.yaml
 
           kubectl apply -f http-to-https-redirect.yaml
-          
+
+      - name: Deploy Sablier and Elasticsearch
+        run: |
+          kubectl apply -k sablier
+          kubectl apply -k elasticsearch

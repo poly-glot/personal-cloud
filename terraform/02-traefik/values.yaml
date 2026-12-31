@@ -58,6 +58,12 @@ ports:
     protocol: TCP
     nodePort: 32443
 
+experimental:
+  plugins:
+    sablier:
+      moduleName: github.com/sablierapp/sablier-traefik-plugin
+      version: v1.5.1
+
 # ACME Certificate Resolver for Let's Encrypt
 certificatesResolvers:
   letsencrypt:

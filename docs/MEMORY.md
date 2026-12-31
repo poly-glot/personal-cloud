@@ -51,7 +51,7 @@ Use this whenever bumping the cluster's Kubernetes version. Verified working on 
 
 5. **Check single points of failure for stateful workloads**:
    - Traefik, Redis and both ticketd replicas keep their data on one volume, `junaid-shared-data` (see [Shared data volume](#shared-data-volume)). It attaches to one node at a time, so they all move together, and they stay Pending until OCI has moved the volume and the new node has the `role=main` label (Traefik).
-   - `kubectl get pvc -A` must list only the three `shared-data` claims. Any other claim is a volume of its own.
+   - `kubectl get pvc -A` must list only the four `shared-data` claims. Any other claim is a volume of its own.
 
 6. **Sanity baseline**:
    ```bash
@@ -219,6 +219,7 @@ One 150 GB OCI volume holds the data of every stateful pod, one folder each. It 
 | `traefik` | `kube-system/traefik` | `kube-system/shared-data` |
 | `redis` | `redis/redis-master` | `redis/shared-data` |
 | `ticketd-0`, `ticketd-1` | `ticketlist/ticketd-0`, `ticketlist/ticketd-1` | `ticketlist/shared-data` |
+| `elasticsearch` | `elasticsearch/elasticsearch-0`, only while awake | `elasticsearch/shared-data` |
 
 The volume is `junaid-shared-data`, `ocid1.volume.oc1.uk-london-1.abwgiljr2kc27d7wiodxp6mh5uo3wlhlqmvzbrfzs2b2sg2ndetu74pr2oqa`, created by hand and outside Terraform:
 
@@ -229,25 +230,25 @@ oci bv volume create --compartment-id "$TENANCY" --availability-domain gRyn:UK-L
 
 **Growing it.** The claims have no StorageClass, so Kubernetes volume expansion is not available: grow the volume and the filesystem by hand. An OCI volume cannot be shrunk. These steps took it from 50 GB to 150 GB on 2026-12-31:
 
-1. Scale `traefik`, `redis-master` and `ticketd` to 0 and wait until `kubectl get volumeattachment` is empty.
+1. Scale `traefik`, `redis-master`, `ticketd` and `elasticsearch` to 0 and wait until `kubectl get volumeattachment` is empty.
 2. `oci bv volume update --volume-id <ocid> --size-in-gbs <size>` and wait for `AVAILABLE`.
-3. Change the size in `shared-storage/`. Check that all three PVs are `Retain`, delete the three PVCs and PVs by name, then `kubectl apply -k shared-storage`.
+3. Change the size in `shared-storage/`. Check that all four PVs are `Retain`, delete the four PVCs and PVs by name, then `kubectl apply -k shared-storage`.
 4. Run a privileged pod that mounts `redis/shared-data` and run `resize2fs <device>` in it (the device is the one `/proc/mounts` shows for the mount). The volume is ext4 with no partition table, so it grows while mounted.
-5. Delete the pod and scale back: `traefik` 1, `redis-master` 1, `ticketd` 2.
+5. Delete the pod and scale back: `traefik` 1, `redis-master` 1, `ticketd` 2. Elasticsearch starts with its next request.
 
-A claim cannot cross namespaces, so `shared-storage/` declares one PV and one PVC per namespace, and the three PVs carry the same `volumeHandle`. Kubernetes treats them as one disk: `kubectl get volumeattachment` shows a single attachment, named after whichever PV was used first. `kubectl apply -k shared-storage` needs the `redis` and `ticketlist` namespaces to exist. The ticketd side is in ticketlist-zigstore, `k8s/oke/kustomization.yaml`.
+A claim cannot cross namespaces, so `shared-storage/` declares one PV and one PVC per namespace, and the four PVs carry the same `volumeHandle`. Kubernetes treats them as one disk: `kubectl get volumeattachment` shows a single attachment, named after whichever PV was used first. `kubectl apply -k shared-storage` needs the `elasticsearch`, `redis` and `ticketlist` namespaces to exist. The ticketd side is in ticketlist-zigstore, `k8s/oke/kustomization.yaml`.
 
 **Rules**
 
-- **Every PV is `Retain`.** With `Delete`, removing one claim would destroy the data of all four pods.
+- **Every PV is `Retain`.** With `Delete`, removing one claim would destroy the data of every pod.
 - **Every pod mounts with `subPath` or `subPathExpr`,** init containers included. Without it the pod sees, and can overwrite, everyone's data.
 - **Never set `fsGroup` on a pod that uses the volume.** The kubelet applies it to the whole disk, not to the folder, and changes the owner of everyone's files.
 - **A new folder is created `root:root 0755`.** A workload that does not run as root needs its folder prepared by a root init container or a helper pod. Traefik (uid 65532) relies on its `volume-permissions` init container, which creates `acme.json` and hands it over.
-- **One disk, shared fate.** A full disk, a lost volume or a slow neighbour hits all four pods. ticketd's two replicas protect against a crashed process, not against losing the disk. The volume has no backup policy, so nothing else holds a copy.
+- **One disk, shared fate.** A full disk, a lost volume or a slow neighbour hits every pod on it. ticketd's two replicas protect against a crashed process, not against losing the disk. The volume has no backup policy, so nothing else holds a copy.
 - **One node only.** The volume attaches to one node at a time. A second node cannot run any of these pods while the first still does.
 - **To add a stateful pod:** pick a new folder name, mount `shared-data` with that `subPath`, and add a PV and PVC pair to `shared-storage/` if the namespace is new.
 
-**Performance.** The volume has run at 10 VPU (Balanced) since 2026-12-31: 60 IOPS and 480 KB/s per GB, so 9,000 IOPS and 72 MB/s for all four pods together. It was created at 0 VPU (Lower Cost, 300 IOPS and 36 MB/s) and raised online, with about 3.5 minutes in `PROVISIONING`:
+**Performance.** The volume has run at 10 VPU (Balanced) since 2026-12-31: 60 IOPS and 480 KB/s per GB, so 9,000 IOPS and 72 MB/s for all pods together. It was created at 0 VPU (Lower Cost, 300 IOPS and 36 MB/s) and raised online, with about 3.5 minutes in `PROVISIONING`:
 
 ```bash
 oci bv volume update --volume-id ocid1.volume.oc1.uk-london-1.abwgiljr2kc27d7wiodxp6mh5uo3wlhlqmvzbrfzs2b2sg2ndetu74pr2oqa --vpus-per-gb 10
@@ -267,6 +268,113 @@ Measured on 2026-12-31, at 10 VPU unless stated:
 | Elasticsearch 9.5.9, 2 GB index, cold page cache: first search / first kNN from scale-up | 27 / 41 s (32 / 61 s at 0 VPU) |
 
 Cost: the boot and shared volumes total 197 GB, inside the 200 GB allowance, and December's usage report charged performance units only on the GB above it, so the expected charge is £0 (see [free-tier facts](#oci-free-tier-facts-that-bit-me)). If they were charged on the whole volume, December's rate of £0.68 per 50 GB a month at 10 VPU gives about £2.04.
+
+---
+
+## Elasticsearch, asleep when idle
+
+A single Elasticsearch 9.5.9 node for any consumer that needs one, in its own namespace. It runs only while someone uses it: the first request with an API key starts it, and 30 minutes after the last one it is scaled to zero. Nothing in its manifests refers to a consumer. A consumer needs the endpoint and a key, and nothing else.
+
+### For a consumer
+
+- **Endpoint:** `https://elasticsearch.junaid.guru`, with `Authorization: ApiKey <key>` on every request.
+- **Allow up to 60 seconds for the first response.** While Elasticsearch is asleep the request is held, for about 32 seconds, and then answered by Elasticsearch itself. Set the response timeout to 60 seconds and no retry is needed.
+- **With a shorter timeout, retry for at least 45 seconds in total.** A request the client abandons still starts Elasticsearch, so a later attempt succeeds.
+- **Retry 502, 503 and 504.** They mean that Elasticsearch did not start in time or is not reachable yet. The wake path never sends a redirect or an HTML page.
+
+| Client | Cold wake, 2026-12-31 |
+|---|---|
+| zig-cdc's Elasticsearch sink: 60 s response timeout, 6 attempts, 200 ms doubling | Succeeds on the first attempt, after 32 s |
+| 3 s response timeout, 6 attempts, 200 ms doubling | Fails after 25 s |
+| 3 s response timeout, 7 attempts, 1 s doubling | Succeeds on attempt 6, after 47 s |
+
+### How it works
+
+| Piece | Where | Role |
+|---|---|---|
+| StatefulSet `elasticsearch`, 2 GB heap, 4500 MiB requested, 5 GiB limit | `elasticsearch/` | Data in the `elasticsearch` folder of the [shared volume](#shared-data-volume) |
+| Sablier 1.22.2 | `sablier/`, namespace `sablier` | Scales the StatefulSet up and down |
+| Sablier plugin v1.5.1 | `terraform/02-traefik/values.yaml` | Lets Traefik ask Sablier before it forwards a request |
+| Middleware and IngressRoute `wake-on-request` | `elasticsearch/wake-on-request.yaml` | Hold requests that carry an API key until Elasticsearch is ready |
+| Ingress `elasticsearch` | `elasticsearch/ingress.yaml` | Certificate, and every other request |
+
+**Only a request with an `Authorization: ApiKey` header wakes it.** The two routes share the host, and the IngressRoute wins because its rule is longer. Without this split Elasticsearch would never sleep: within 12 minutes of the certificate being issued about 100 requests from strangers had arrived, and more kept coming every few minutes. One in half an hour is enough to keep it awake. On the Ingress they get a 503 while it sleeps and Elasticsearch's 401 while it is awake, and they neither start it nor keep it awake. The header is matched, not checked, so a request with an invalid key does wake it.
+
+**The idle timeout is a sliding window.** Each request with an API key moves the end to 30 minutes after that request. For the request that wakes it, the window starts when Elasticsearch is ready, not when the request was sent. If that client gives up early, the window starts at the moment it gave up. Example: a request at 10:00 is answered at 10:01, so Elasticsearch sleeps at 10:31. Another request at 10:15 moves that to 10:45.
+
+**Settings that look optional and are not**
+
+- **`nativeLB: true` on the IngressRoute.** Traefik normally forwards to pod addresses, and it keeps the list it had when the request arrived. For a request that was held, that list is empty, so the plugin answers with a redirect to the same address (302, or 307 for a POST). With `nativeLB` Traefik forwards to the Service address, which never changes. This is why the plugin's README says that blocking is not supported on Kubernetes.
+- **`sablierapp.dev/ready-after: 2s`.** kube-proxy needs a moment to route to a new pod. In the test, 21 of 30 requests released on a wake got a 502 without the delay, and none of 30 with it.
+- **`blocking` in the middleware.** The plugin's `dynamic` strategy answers 200 with an HTML waiting page, even to a POST.
+- **`timeout: 55s`.** Traefik's default read timeout is 60 seconds, so the wait has to end before it.
+- **No `replicas` in the StatefulSet.** `kubectl apply` then leaves a sleeping Elasticsearch asleep and a running one running.
+
+**Permissions.** Sablier can read Deployments and StatefulSets in the whole cluster, and can scale only the workloads that grant it. The grant for this one is the Role `sablier-scale` in the `elasticsearch` namespace. To put another workload to sleep, copy that Role, the labels, the annotations and the routes.
+
+### Credentials
+
+Two Secrets in the namespace `elasticsearch`, created by hand and not in git. These commands print them:
+
+```bash
+kubectl -n elasticsearch get secret elasticsearch-credentials -o jsonpath='{.data.password}' | base64 -d
+kubectl -n elasticsearch get secret elasticsearch-api-key-zig-cdc -o jsonpath='{.data.api-key}' | base64 -d
+```
+
+`elasticsearch-credentials` holds the `elastic` superuser. It has to exist before the first deploy:
+
+```bash
+openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 40 \
+  | kubectl -n elasticsearch create secret generic elasticsearch-credentials --from-literal=username=elastic --from-file=password=/dev/stdin
+```
+
+**An API key for another consumer.** Elasticsearch has to be awake: `kubectl -n elasticsearch scale statefulset elasticsearch --replicas=1` starts it, and Sablier puts it back to sleep after five idle minutes. The key goes straight into a Secret and is not printed. Replace `"*"` with the consumer's index names to keep it away from other consumers' data.
+
+```bash
+CONSUMER=my-app
+kubectl -n elasticsearch exec -i elasticsearch-0 -c elasticsearch -- sh -c \
+  'curl -fsS -u "elastic:$ELASTIC_PASSWORD" -H "Content-Type: application/json" -d @- localhost:9200/_security/api_key' <<JSON \
+  | jq --arg consumer "$CONSUMER" '{apiVersion: "v1", kind: "Secret", metadata: {name: ("elasticsearch-api-key-" + $consumer), namespace: "elasticsearch"}, stringData: {"api-key": .encoded, id: .id}}' \
+  | kubectl create -f -
+{"name": "$CONSUMER", "role_descriptors": {"$CONSUMER": {"cluster": [], "indices": [{"names": ["*"], "privileges": ["create_index", "delete_index", "maintenance", "read", "view_index_metadata", "write"]}]}}}
+JSON
+```
+
+The key `zig-cdc` was created this way. It can create, fill, search and delete indices. It gets a 403 on everything at cluster level, and that includes `GET /` and `/_cluster/health`. Spring Boot's Elasticsearch health check calls `/_cluster/health`, so the consumer has to switch it off (`management.health.elasticsearch.enabled=false`) or use a key with the cluster privilege `monitor`. With the check on, every probe would also keep Elasticsearch awake.
+
+To revoke a key, send `DELETE /_security/api_key` with `{"ids": ["<id from the Secret>"]}` as `elastic`, then delete the Secret.
+
+### Operating it
+
+- **Change the idle timeout:** `sessionDuration` in `elasticsearch/wake-on-request.yaml`, then `kubectl apply -k elasticsearch`. A running session keeps its old end until the next request. Never go below one minute: when the client gives up early, a shorter session ends before Elasticsearch is ready and stops it again.
+- **Start or stop it by hand:** `kubectl scale`. After a start by hand, or a restart of Sablier while Elasticsearch is up, Sablier adopts it within 30 seconds with a five-minute session.
+- **See what Sablier did:** `kubectl -n sablier logs deploy/sablier`. `dispatched` is a wake, `expired` is a sleep.
+- **Deploy order:** the namespace, `shared-storage`, Traefik, `sablier`, `elasticsearch`. Both workflows follow it.
+
+**Upgrading Traefik.** Plugin v1.5.1 is the last version for Traefik 3.6 and 3.7, and v1.6.0 needs 3.8. When the chart pin moves, move `experimental.plugins.sablier.version` in the same change, then test a cold wake. Traefik downloads the plugin every time it starts. If the download fails, it logs `Plugins are disabled because an error has occurred`, starts anyway and serves every other host. Requests with an API key then fall through to the Ingress: they work while Elasticsearch is awake and get a 503 while it sleeps, and nothing wakes it. Restart Traefik once the plugins site is reachable.
+
+### Measured on 2026-12-31
+
+| Measurement | Result |
+|---|---|
+| First request from cold, over the internet, to Elasticsearch's answer | 32.1 to 33.9 s |
+| Request while awake | 0.1 to 0.4 s |
+| Scale to zero, until the pod is gone | 4 s |
+| Node memory in use, awake / asleep, nearly empty data folder | 5,040 MiB / 2,563 MiB |
+| Ingress downtime when the plugin was added (rolling update) | none in 179 requests over 35 s |
+
+A larger index makes the first searches slower and fills more of the 5 GiB (see [Performance](#shared-data-volume)).
+
+### When something fails
+
+| Situation | What a client with a key gets |
+|---|---|
+| Elasticsearch does not become ready in 55 s | 504 with a JSON body. The start goes on, so a later request can succeed |
+| Sablier is down, Elasticsearch awake | Normal answers, because of `failOpen` |
+| Sablier is down, Elasticsearch asleep | 502 at once, until Sablier is back |
+| Traefik restarts while a request is held | Not tested. Traefik's default grace period is 10 seconds, so expect a closed connection. The start goes on, so a retry succeeds |
+| The node is replaced | Not tested. Nothing answers until the shared volume has moved and Traefik is back. The first request with a key then starts Elasticsearch on the new node, which also has to pull its image, so expect more than 55 s and a 504 or two |
+| A primary shard is lost | The start-up check waits for all primary shards, so Elasticsearch never becomes ready and its container restarts every five to ten minutes. `/_cluster/health` in the pod shows `red` |
 
 ---
 

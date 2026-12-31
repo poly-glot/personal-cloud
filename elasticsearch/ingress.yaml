@@ -1,0 +1,24 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt
+  name: elasticsearch
+  namespace: elasticsearch
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: elasticsearch.junaid.guru
+      http:
+        paths:
+          - backend:
+              service:
+                name: elasticsearch
+                port:
+                  number: 9200
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - elasticsearch.junaid.guru

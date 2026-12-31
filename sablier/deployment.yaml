@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: sablier
+  name: sablier
+  namespace: sablier
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sablier
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: sablier
+    spec:
+      containers:
+        - args:
+            - start
+            - --provider.auto-stop-on-startup=false
+            - --provider.auto-warm-externally-started=true
+            - --provider.name=kubernetes
+            - --strategy.blocking.default-refresh-frequency=1s
+          image: docker.io/sablierapp/sablier:1.22.2
+          name: sablier
+          ports:
+            - containerPort: 10000
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+          resources:
+            limits:
+              memory: 128Mi
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+      securityContext:
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: sablier
