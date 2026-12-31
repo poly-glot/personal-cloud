@@ -66,13 +66,13 @@ resource "oci_containerengine_node_pool" "k8s_node_pool" {
         subnet_id           = oci_core_subnet.vcn_private_subnet.id
       }
     }
-    size = 2
+    size = 1
   }
   node_shape = "VM.Standard.A1.Flex"
 
   node_shape_config {
-    memory_in_gbs = 12
-    ocpus         = 2
+    memory_in_gbs = 24
+    ocpus         = 4
   }
 
   node_source_details {

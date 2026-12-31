@@ -105,42 +105,40 @@ oci ce node-pool update --node-pool-id "$NODE_POOL_ID" --placement-configs file:
 
 **Current state (left intentionally): `placement_configs` = AD-1 only.** This matches the AD-1-pinned volumes and makes node cycling reliable. It sacrifices AD-failure resilience — but the single-replica AD-1 volumes have no AD resilience anyway, so it's the honest config. To restore the 3-AD spread you'd re-run the CLI update with all three ADs, but expect OKE to immediately rebalance (cycling a node to AD-2/3 → Traefik breaks again). Don't restore casually.
 
-**After cycling, new nodes come up with NO `role` label** → label them (`10.0.1.X role=main` for the Traefik/Redis node, the other `role=worker`) or Traefik stays `Pending`.
+**After cycling, a new node comes up with NO `role` label** → label it `role=main` or Traefik stays `Pending`.
 
-### Preferred: surge cycle (used 2026-12-14)
+### Preferred: surge cycle
 
-**The workloads no longer fit on one node.** Dec 2026: non-DaemonSet requests were 1890m CPU / 9222 MiB against ~1650m / 8466 MiB free on one A1 node (1830m / 8650 MiB allocatable minus ~180m / 184 MiB of DaemonSets), mostly `dmozdb-0`'s 5 GiB. The delete-and-replace cycle below therefore leaves pods Pending for the 5–8 min replacement window. Re-check before each upgrade:
+**The pool is one node: 1 × VM.Standard.A1.Flex, 4 OCPU / 24 GB** (since 2026-12-31; before that 2 × 2 OCPU / 12 GB). The node reports 4 CPU and 23496080 KiB capacity, 3815m / 19673 MiB allocatable. Requests on 2026-12-31 were 1170m / 3000 MiB, DaemonSets included.
 
-```bash
-kubectl get pods -A -o json | jq '[.items[]|select(.status.phase=="Running")|select((.metadata.ownerReferences//[])|map(.kind)|index("DaemonSet")|not)|.spec.containers[].resources.requests]'
-```
+To replace the node, add the new one before removing the old one:
 
-The surge cycle never runs on one node. The tenancy accepts a third A1 node (pay-as-you-go; costs pence for the ~15 min above the Always-Free 4 OCPU / 24 GB):
-
-1. `oci ce node-pool update --node-pool-id "$NODE_POOL_ID" --size 3 --force --wait-for-state SUCCEEDED`. New node A comes up on the new image in AD-1 (~2.5 min to Ready).
+1. `oci ce node-pool update --node-pool-id "$NODE_POOL_ID" --size 2 --force --wait-for-state SUCCEEDED`. New node A comes up from the pool template in AD-1. This needs 8 OCPU for a few minutes. 8 has not been tried in this tenancy (6 has, on 2026-12-14 and 2026-12-31); the 4 above the Always-Free allowance cost pence.
 2. Wait until `kubectl get csinode <A> -o jsonpath='{.spec.drivers[*].name}'` lists `blockvolume.csi.oraclecloud.com` before moving any PVC pod onto it.
-3. `kubectl label node <A> role=main --overwrite; kubectl label node <old main> role=worker --overwrite`, then `kubectl cordon <old worker> <old main>` so evicted pods don't land on the other old node.
-4. Drain the old worker (same flags as below), then `oci ce node-pool delete-node … --is-decrement-size false --force`. The pool stays at 3 and OKE creates node B. Wait for B Ready and CSI, then `kubectl label node <B> role=worker`.
-5. Drain the old main, `delete-node … --is-decrement-size true --force` (pool back to 2), then immediately `gh workflow run terraform-network-loadbalancer.yaml`. The deleted node is DELETING, not ACTIVE, by the time terraform reads the pool, so the NLB moves to a new node. Check with the backend-set list command below.
+3. `kubectl label node <A> role=main --overwrite; kubectl label node <old> role=worker --overwrite; kubectl cordon <old>`.
+4. Move CoreDNS first. `kube-dns-autoscaler` counts only schedulable nodes, so it holds CoreDNS at 1 replica, possibly on the old node: delete that pod and wait for the new one on A.
+5. `kubectl -n ticketlist delete pod ticketd-1` if it is on the old node, wait for Ready and compare LSNs, so that A has a caught-up replica before the leader moves.
+6. Drain the old node (flags below). Wait until every pod is Ready.
+7. `oci ce node-pool delete-node … --is-decrement-size true --force` (pool back to 1). As soon as the old node is DELETING, `gh workflow run terraform-network-loadbalancer.yaml`, then check with the backend-set list command below.
+8. Compare ticketd LSNs again (see [Verification](#verification)).
 
-Gotchas seen on the Dec 2026 run:
+`--query 'opc-work-request-id'` on `delete-node` prints a JMESPath error (`^`), but the delete still happens. Check the pool state before retrying.
 
-- **`--query 'opc-work-request-id'` on `delete-node` prints a JMESPath error (`^`), but the delete still happens.** Check the pool state before retrying.
-- `kube-dns-autoscaler` counts only schedulable nodes, so with two nodes cordoned CoreDNS drops to 1 replica. Check that it is back to 2 with a replica off the old main before draining it.
-- `ticketd` now has a `failover-controller`. Draining the leader's node promoted the replica, and the old leader rejoined as replica with LSNs converged. No manual `delete pod` was needed (contrast with the Sept note below), but still compare LSNs.
 - `clustersecret/ocirsecret` (SAP operator, `core.cs.sap.com`) was in `Error` from 2026-04-26 until 2026-12-14. toolbox's `cd.yaml` left a plain `toolbox/ocirsecret` that the operator could not take over (`secrets "ocirsecret" already exists`). Cause, found 2026-12-14: its `kubectl create namespace --dry-run | kubectl apply` dropped the `registry=oci` label (the namespace's last-applied config has it), so the operator deleted its copy, and the next line copied a plain one from default into the gap. Fixed in toolbox `4d4cad4` (copy removed) and `ae67270` (applies `deployment/base/namespace.yaml` instead); a deploy now leaves the secret untouched. zig-directory's `cd.yaml` had the same two lines for `dmozdb`; fixed in zig-directory `07c20e9`. The ClusterSecret template also still held the 2023-09-14 "Docker Registry" token. Fixed 2026-12-14: template refreshed to the 2026-04-26 token, the plain toolbox copy deleted, and the operator recreated it. The ClusterSecret is now `Ready` and owns toolbox and dmozdb (namespaces labelled `registry=oci`); default and redis keep plain copies. The 2023 token was deleted later that day; see [Before deleting an OCI auth token](#before-deleting-an-oci-auth-token). Note: the CR's `last-applied-configuration` annotation, which held the deleted 2023 token, was removed on 2026-12-14; `secrets/docker-registry.yaml` holds a `BASE64DATA` placeholder. Never `kubectl apply` that file as-is.
+
+#### Collapsing two nodes into one (2026-12-31)
+
+The template was changed first with `oci ce node-pool update --node-shape-config '{"ocpus":4,"memoryInGBs":24}'`, which does not touch running nodes. The old worker was drained and deleted with `--is-decrement-size false`, so OKE built a 4 OCPU node from the new template (Ready with CSI about 3 minutes after the delete). After steps 3 to 6 the old main was deleted with `--is-decrement-size true`. The tenancy ran 6 OCPU for about 10 minutes. Ingress was down twice: about 100 s while the old main drained and the volumes moved, and about 90 s from the old main's deletion until the NLB workflow had applied.
 
 ### Cycling nodes manually (the missing step)
 
-Run after the workflow succeeds. **One node at a time** for minimum downtime. **Pin placement to AD-1 first (see AD-pinning trap above).**
-
-**Order that minimises Traefik downtime:** cycle the `worker` node first. When its replacement is Ready, label the replacement `role=main` *before* draining the old `main` node — Traefik and Redis master then reschedule onto it immediately instead of sitting Pending until the second replacement is labelled. Label the second replacement `role=worker` when it arrives.
+With one node, `--is-decrement-size false` removes it before its replacement is Ready, so everything is down for the replacement window (5–8 min) and until the NLB is re-applied. Use it only if the surge cycle above is refused.
 
 ```bash
 TENANCY=ocid1.tenancy.oc1..aaaaaaaaje52yql3f2nlli7zur5fvweb3xizhkmjbx65eocerfkqge7hkyaq
 NODE_POOL_ID=$(oci ce node-pool list --compartment-id "$TENANCY" --query 'data[0].id' --raw-output)
 
-# For each node still on the old version:
+# The node still on the old version:
 NODE_NAME=10.0.1.X    # kubectl name (the InternalIP)
 NODE_OCID=$(oci ce node-pool get --node-pool-id "$NODE_POOL_ID" \
   --query "data.nodes[?\"private-ip\"=='$NODE_NAME' && \"lifecycle-state\"=='ACTIVE'].id | [0]" --raw-output)
@@ -156,8 +154,8 @@ oci ce node-pool delete-node \
   --is-decrement-size false \
   --force
 
-# Wait for replacement Ready before doing the next node
-until kubectl get nodes --no-headers | grep -E "Ready " | wc -l | grep -q 2; do sleep 15; done
+# Wait for the replacement, then label it and re-apply the NLB
+until kubectl get nodes --no-headers | grep -v "^$NODE_NAME " | grep -q " Ready "; do sleep 15; done
 ```
 
 ### Post-cycle: re-apply NLB stack (otherwise traffic dies)
@@ -168,7 +166,7 @@ When old nodes are deleted, NLB backend IPs still point at the dead nodes. **All
 gh workflow run terraform-network-loadbalancer.yaml --repo poly-glot/personal-cloud --ref main
 ```
 
-The 03 stack uses `local.main_node_ip = local.active_nodes[0].private_ip` to derive backend IPs. Re-applying picks up the new node IP and updates `junaid-backend-set` (port 32080 → Traefik HTTP) and `junaid-backend-set-https` (port 32443 → Traefik HTTPS). Traefik's Service is NodePort with the default `externalTrafficPolicy: Cluster`, so any ACTIVE node works as the backend — it does not have to be the `role=main` node. You can run this as soon as the *first* replacement is ACTIVE; no need to wait for the second.
+The 03 stack uses `local.main_node_ip = local.active_nodes[0].private_ip` to derive backend IPs. Re-applying picks up the new node IP and updates `junaid-backend-set` (port 32080 → Traefik HTTP) and `junaid-backend-set-https` (port 32443 → Traefik HTTPS). Traefik's Service is NodePort with the default `externalTrafficPolicy: Cluster`, so any ACTIVE node works as the backend. Run it once the old node is DELETING and the new one is ACTIVE.
 
 Check what the NLB actually points at (there are three NLBs in the tenancy; only `junaid-nlb` is terraform-managed — the two `ticketlist/ticketd-*-nlb` ones are created by `Service type=LoadBalancer` and the OCI cloud controller keeps their backends current on its own):
 
@@ -179,14 +177,11 @@ oci nlb backend-set list --network-load-balancer-id "$NLB" --all --query 'data.i
 
 ### Post-cycle: ensure node labels
 
-Traefik has a hard `nodeSelector: role=main`; Redis master has a *preferred* (weight 100) affinity for `role=main`, so it follows Traefik. New nodes don't get these labels automatically. The kubernetes-upgrade workflow has a `label-nodes` job that runs `deployment/node-labeler/` (the node already labelled `main` keeps it; with none labelled, the lowest lexically-sorted node name → `main`; rest → `worker`), but if the workflow failed mid-flight you may need to label manually. In the surge cycle, label the new node `main` by hand before deleting the old main, or the labeler picks by name.
+Traefik has a hard `nodeSelector: role=main`; Redis master has a *preferred* (weight 100) affinity for `role=main`, so it follows Traefik. A new node doesn't get the label automatically. The kubernetes-upgrade workflow has a `label-nodes` job that runs `deployment/node-labeler/` (the node already labelled `main` keeps it; with none labelled, the lowest lexically-sorted node name → `main`; rest → `worker`), but if the workflow failed mid-flight you may need to label manually. In the surge cycle, label the new node `main` by hand before draining the old one.
 
 ```bash
 kubectl label node 10.0.1.X role=main --overwrite
-kubectl label node 10.0.1.Y role=worker --overwrite
 ```
-
-(The convention so far: pick one node as `main`, rest as `worker`. Traefik wants `main`.)
 
 ### Verification
 
@@ -204,17 +199,15 @@ done
 kubectl get pods -A --no-headers | awk '$4!="Running"&&$4!="Completed"'
 ```
 
-**ticketd replica does not re-follow a restarted leader — restart it (bit us 2026-09-06).** `ticketlist/ticketd` runs with `TICKETD_SYNC_STANDBYS=1` and `ZIGSTORE_QUORUM_DEADLINE_MS=15000`. When the node hosting the leader (`ticketd-0`) is cycled, the replica (`ticketd-1`) logs `receiver session ended: error.ConnectionClosed — reconnecting` and then never reconnects to the *new* leader pod (stale IP for `ticketd-0.ticketd`). The leader then has no sync standby, so **every write blocks for the 15 s quorum deadline** while reads stay fast. The Cloud Run edge (`ticketlist-edge`) times out at 10 s → users see "internal error" on join-queue, its logs say `engine timeout after 10000ms`, `/api/cart/start` takes 10012 ms, `/healthz/` 503. Pods all look Running; the tell is the agents' `/status` LSNs diverging (`wget -qO- http://<pod-ip>:7001/status` → `durableLsn` leader 114 vs replica 98) and the watchdog's `lagLsn` climbing. Fix: `kubectl -n ticketlist delete pod ticketd-1` — it reboots, fetches a base backup from the current leader, and LSNs converge within seconds. Do this after any node cycle that moved `ticketd-0`. (Real fix belongs in the ticketd agent: re-resolve the leader on reconnect.)
+**ticketd replica does not re-follow a restarted leader — restart it (bit us 2026-09-06).** `ticketlist/ticketd` runs with `TICKETD_SYNC_STANDBYS=1` and `ZIGSTORE_QUORUM_DEADLINE_MS=15000`. When the node hosting the leader (`ticketd-0`) is cycled, the replica (`ticketd-1`) logs `receiver session ended: error.ConnectionClosed — reconnecting` and then never reconnects to the *new* leader pod (stale IP for `ticketd-0.ticketd`). The leader then has no sync standby, so **every write blocks for the 15 s quorum deadline** while reads stay fast. The Cloud Run edge (`ticketlist-edge`) times out at 10 s → users see "internal error" on join-queue, its logs say `engine timeout after 10000ms`, `/api/cart/start` takes 10012 ms, `/healthz/` 503. Pods all look Running; the tell is the agents' `/status` LSNs diverging (`wget -qO- http://<pod-ip>:7001/status` → `durableLsn` leader 114 vs replica 98) and the watchdog's `lagLsn` climbing. Fix: `kubectl -n ticketlist delete pod ticketd-1` — it reboots, fetches a base backup from the current leader, and LSNs converge within seconds. Do this after any node cycle that moved `ticketd-0`. It happened again on 2026-12-31: `ticketd-1` had already moved to the new node, the drain then moved `ticketd-0`, which came back as leader, and the replica stayed at LSN 1931667 while the leader reached 1931670 until it was deleted. On 2026-12-14 the `failover-controller` promoted the replica instead and no delete was needed, so compare LSNs either way (read them twice, a few seconds apart). (Real fix belongs in the ticketd agent: re-resolve the leader on reconnect.)
 
 Fresh nodes show scary-looking transient events for the first ~2 minutes while daemonsets register: `FailedCreatePodSandBox … /run/flannel/subnet.env: no such file`, `CSINode … does not contain driver blockvolume.csi.oraclecloud.com`, and `FailedAttachVolume … device attribute /dev/oracleoci/oraclevdb is already in use` (two PVCs attaching at once). All self-heal. Don't act on them before the 3-minute mark.
 
 ### Estimated downtime
 
 - **Control plane upgrade**: ~5–10 min, no workload impact (kubelets keep talking to old API server which is rolling).
-- **Per node cycle**: ~5–8 min replacement + drain time. RWO-PVC workloads (Traefik, Redis master) move = brief downtime per cycle.
-- **NLB backend re-apply**: ~30s, but **all HTTP/HTTPS traffic is down between node cycle and NLB apply** if you forget the post-cycle step. Don't forget.
-
-Total: 30–60 min for a 2-node cluster, with ~5 min visible downtime per ingress host (single Traefik replica means no HA).
+- **Node replacement with the surge cycle**: the single Traefik replica has no HA, so expect ~2 min of ingress downtime while it moves and ~90 s more between deleting the old node and the NLB apply.
+- **NLB backend re-apply**: the workflow takes about a minute, and **all HTTP/HTTPS traffic is down between the old node's deletion and the apply**. Don't forget it.
 
 ---
 
@@ -265,7 +258,7 @@ kubectl create secret docker-registry ocirsecret \
   --docker-password="$TOKEN" \
   --namespace=default
 
-# toolbox + dmozdb (labelled registry=oci) are owned by the ClusterSecret:
+# toolbox (labelled registry=oci) is owned by the ClusterSecret:
 # refresh its template from default. Never hand-create a copy there, or the
 # operator jams on "already exists" and its template goes stale.
 umask 077
@@ -318,14 +311,13 @@ Stale MySQL admin creds live in GSM as `db-admin-user` / `db-admin-pass`. OCI tf
 ## OCI free-tier facts that bit me
 
 - **Block volume minimum**: 50 GB. Kubernetes PVCs requesting `1Gi` get a 50 GiB volume. Cannot shrink.
-- **Use `oci-bv-low-cost` (vpusPerGB: 0) for anything that isn't IOPS-hungry.** The default SC is `oci-bv` (10 VPU), which adds a "Block Volume - Performance Units" charge of ≈ £0.68/mo per 50 GB volume on top of ≈ £1.02 storage. Traefik and Redis have always run fine at 0 VPU. Migrated dmozdb + denokv to low-cost on 2026-09-07; ticketd's two volumes are the last on 10 VPU, left there because its sync replication has a 15 s quorum deadline (measure write latency before moving them).
-- **A volume's VPU tier CAN be changed in place with the OCI CLI, without touching the PVC.** `oci bv volume update --volume-id <ocid from the PV's spec.csi.volumeHandle> --vpus-per-gb 10` is online (state goes PROVISIONING → AVAILABLE while attached and in use). The StorageClass on the PVC then no longer describes the real tier, so note it here. Done for dmozdb (`data-dmozdb-0`) on 2026-10-27: 0 → 10 VPU for the 17 GB full-dump store; adds ≈ £0.68/mo.
+- **Use `oci-bv-low-cost` (vpusPerGB: 0) for anything that isn't IOPS-hungry.** The default SC is `oci-bv` (10 VPU), which adds a "Block Volume - Performance Units" charge of ≈ £0.68/mo per 50 GB volume on top of ≈ £1.02 storage. Traefik and Redis have always run fine at 0 VPU. ticketd's two volumes are the only ones on 10 VPU, left there because its sync replication has a 15 s quorum deadline (measure write latency before moving them).
+- **A volume's VPU tier CAN be changed in place with the OCI CLI, without touching the PVC.** `oci bv volume update --volume-id <ocid from the PV's spec.csi.volumeHandle> --vpus-per-gb 10` is online (state goes PROVISIONING → AVAILABLE while attached and in use). The StorageClass on the PVC then no longer describes the real tier, so note it here. Done on 2026-10-27 for the dmozdb volume, since deleted.
 - **Changing a PVC's storage class needs a data migration** — the field is immutable and OCI has no in-place VPU change via CSI. StatefulSet `volumeClaimTemplates` don't pin a `storageClassName` here, so they inherit the default; the migration works by **pre-creating the PVC under the exact name the template would generate** (`<template>-<sts>-<ordinal>`, e.g. `data-dmozdb-0`), which the StatefulSet then adopts instead of creating its own. Procedure: scale sts to 0 → mount the old PVC in a busybox pod and `tar cf - -C /vol .` to local disk → verify the tar → delete the PVC (reclaim is Delete, the OCI volume is destroyed) → create the replacement PVC with `storageClassName: oci-bv-low-cost` → mount it in a helper pod and `tar xf -` the data back → scale sts to 1. Pin helper pods to the node with `nodeSelector: kubernetes.io/hostname` since the class is `WaitForFirstConsumer`.
 - **denokv's SQLite lives in the WAL.** `denokv.sqlite` is a 4 KB stub; the data is in `denokv.sqlite-wal` (~170 KB). Copy all three files (`.sqlite`, `-shm`, `-wal`) or a restore silently yields an empty database, and reading with `?immutable=1` reports `no such table: kv` because the WAL isn't replayed.
-- **The dmozdb `web` deployment needs a restart after its backends restart.** Its startup probe latches; pods stay `0/1 Running` with no useful log line until `kubectl -n dmozdb rollout restart deploy web`.
 - **Volume backup billing**: orphan backups from deleted boot volumes still cost ~$0.018/GB·mo on `unique-size-in-gbs`. The bronze policy backup naming `Auto-backup ... via policy: bronze` indicates auto-attached policy from console (not terraform). Check periodically.
 - **NLB**: Network Load Balancers are **free** — the August 2026 usage report shows £0 for NLB with three running all month (`junaid-nlb` on 80/443/3306/33060, plus `ticketlist/ticketd-read-nlb` and `ticketlist/ticketd-leader-nlb` auto-created by `Service type=LoadBalancer`). The earlier "$17/mo" note was wrong; that price is for the L7 Load Balancer, which we don't use.
-- **The only paid line item is block storage.** Verified via `oci usage-api usage-summary request-summarized-usages … --query-type COST --group-by '["resourceId","skuName"]'` for August 2026: total £6.84, all "Block Volume - Storage" + "Performance Units". Always Free covers 200 GB of boot + block combined; the two 47 GB OKE boot volumes plus the two 0-VPU volumes (Traefik, Redis) fit inside it. Every further 50 GB Balanced PV costs ≈ £1.70/mo (£1.02 storage + £0.68 performance units). Note a PVC requesting 1Gi or 10Gi still gets a 50 GB volume (OCI minimum), so the bill counts 50 GB per claim regardless of what the manifest asks for. Compute (2 × A1.Flex 2 OCPU/12 GB = exactly the 4 OCPU/24 GB ceiling), MySQL.Free, the BASIC OKE cluster, object storage and VCNs all bill £0.
+- **The only paid line item is block storage.** Verified via `oci usage-api usage-summary request-summarized-usages … --query-type COST --group-by '["resourceId","skuName"]'` for August 2026: total £6.84, all "Block Volume - Storage" + "Performance Units". Always Free covers 200 GB of boot + block combined; since 2026-12-31 the cluster holds 247 GB (one 47 GB OKE boot volume and four 50 GB PVs). Every further 50 GB Balanced PV costs ≈ £1.70/mo (£1.02 storage + £0.68 performance units). Note a PVC requesting 1Gi or 10Gi still gets a 50 GB volume (OCI minimum), so the bill counts 50 GB per claim regardless of what the manifest asks for. Compute (1 × A1.Flex 4 OCPU/24 GB = exactly the 4 OCPU/24 GB ceiling), MySQL.Free, the BASIC OKE cluster, object storage and VCNs all bill £0.
 - **NAT gateways**: free. Multiple stale gateways from old `oke-vcn-quick-*` VCNs are harmless cost-wise.
 - **OCI auth tokens**: 2 per user max. Check quota before generating.
 - **Customer Secret Keys** (S3-compat for OCI Object Storage): also 2 per user max. Used for terraform tfstate backend.
