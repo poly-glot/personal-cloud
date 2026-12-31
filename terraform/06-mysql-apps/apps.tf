@@ -61,3 +61,30 @@ resource "google_secret_manager_secret_version" "app_name" {
   secret      = data.google_secret_manager_secret.app_name[each.key].id
   secret_data = each.value.database
 }
+
+resource "random_password" "directory_cdc" {
+  length           = 32
+  special          = true
+  override_special = "!@#$%^&*()-_+="
+}
+
+resource "mysql_user" "directory_cdc" {
+  user               = "directory-cdc"
+  host               = "%"
+  plaintext_password = random_password.directory_cdc.result
+  tls_option         = "SSL"
+}
+
+resource "mysql_grant" "directory_cdc_replication" {
+  user       = mysql_user.directory_cdc.user
+  host       = mysql_user.directory_cdc.host
+  database   = "*"
+  privileges = ["REPLICATION CLIENT", "REPLICATION SLAVE"]
+}
+
+resource "mysql_grant" "directory_cdc_select" {
+  user       = mysql_user.directory_cdc.user
+  host       = mysql_user.directory_cdc.host
+  database   = "directory"
+  privileges = ["SELECT"]
+}

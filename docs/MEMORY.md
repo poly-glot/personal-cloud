@@ -51,7 +51,7 @@ Use this whenever bumping the cluster's Kubernetes version. Verified working on 
 
 5. **Check single points of failure for stateful workloads**:
    - Traefik, Redis and both ticketd replicas keep their data on one volume, `junaid-shared-data` (see [Shared data volume](#shared-data-volume)). It attaches to one node at a time, so they all move together, and they stay Pending until OCI has moved the volume and the new node has the `role=main` label (Traefik).
-   - `kubectl get pvc -A` must list only the four `shared-data` claims. Any other claim is a volume of its own.
+   - `kubectl get pvc -A` must list only the five `shared-data` claims. Any other claim is a volume of its own.
 
 6. **Sanity baseline**:
    ```bash
@@ -220,6 +220,7 @@ One 150 GB OCI volume holds the data of every stateful pod, one folder each. It 
 | `redis` | `redis/redis-master` | `redis/shared-data` |
 | `ticketd-0`, `ticketd-1` | `ticketlist/ticketd-0`, `ticketlist/ticketd-1` | `ticketlist/shared-data` |
 | `elasticsearch` | `elasticsearch/elasticsearch-0`, only while awake | `elasticsearch/shared-data` |
+| `zig-cdc` | `zig-cdc/zig-cdc` | `zig-cdc/shared-data` |
 
 The volume is `junaid-shared-data`, `ocid1.volume.oc1.uk-london-1.abwgiljr2kc27d7wiodxp6mh5uo3wlhlqmvzbrfzs2b2sg2ndetu74pr2oqa`, created by hand and outside Terraform:
 
@@ -230,13 +231,13 @@ oci bv volume create --compartment-id "$TENANCY" --availability-domain gRyn:UK-L
 
 **Growing it.** The claims have no StorageClass, so Kubernetes volume expansion is not available: grow the volume and the filesystem by hand. An OCI volume cannot be shrunk. These steps took it from 50 GB to 150 GB on 2026-12-31:
 
-1. Scale `traefik`, `redis-master`, `ticketd` and `elasticsearch` to 0 and wait until `kubectl get volumeattachment` is empty.
+1. Scale `traefik`, `redis-master`, `ticketd`, `elasticsearch` and `zig-cdc` to 0 and wait until `kubectl get volumeattachment` is empty.
 2. `oci bv volume update --volume-id <ocid> --size-in-gbs <size>` and wait for `AVAILABLE`.
-3. Change the size in `shared-storage/`. Check that all four PVs are `Retain`, delete the four PVCs and PVs by name, then `kubectl apply -k shared-storage`.
+3. Change the size in `shared-storage/`. Check that all five PVs are `Retain`, delete the five PVCs and PVs by name, then `kubectl apply -k shared-storage`.
 4. Run a privileged pod that mounts `redis/shared-data` and run `resize2fs <device>` in it (the device is the one `/proc/mounts` shows for the mount). The volume is ext4 with no partition table, so it grows while mounted.
-5. Delete the pod and scale back: `traefik` 1, `redis-master` 1, `ticketd` 2. Elasticsearch starts with its next request.
+5. Delete the pod and scale back: `traefik` 1, `redis-master` 1, `ticketd` 2, `zig-cdc` 1. Elasticsearch starts with its next request.
 
-A claim cannot cross namespaces, so `shared-storage/` declares one PV and one PVC per namespace, and the four PVs carry the same `volumeHandle`. Kubernetes treats them as one disk: `kubectl get volumeattachment` shows a single attachment, named after whichever PV was used first. `kubectl apply -k shared-storage` needs the `elasticsearch`, `redis` and `ticketlist` namespaces to exist. The ticketd side is in ticketlist-zigstore, `k8s/oke/kustomization.yaml`.
+A claim cannot cross namespaces, so `shared-storage/` declares one PV and one PVC per namespace, and the five PVs carry the same `volumeHandle`. Kubernetes treats them as one disk: `kubectl get volumeattachment` shows a single attachment, named after whichever PV was used first. `kubectl apply -k shared-storage` needs the `elasticsearch`, `redis`, `ticketlist` and `zig-cdc` namespaces to exist. The ticketd side is in ticketlist-zigstore, `k8s/oke/kustomization.yaml`.
 
 **Rules**
 
@@ -375,6 +376,49 @@ A larger index makes the first searches slower and fills more of the 5 GiB (see 
 | Traefik restarts while a request is held | Not tested. Traefik's default grace period is 10 seconds, so expect a closed connection. The start goes on, so a retry succeeds |
 | The node is replaced | Not tested. Nothing answers until the shared volume has moved and Traefik is back. The first request with a key then starts Elasticsearch on the new node, which also has to pull its image, so expect more than 55 s and a 504 or two |
 | A primary shard is lost | The start-up check waits for all primary shards, so Elasticsearch never becomes ready and its container restarts every five to ten minutes. `/_cluster/health` in the pod shows `red` |
+
+---
+
+## zig-cdc connector
+
+[zig-cdc](https://github.com/poly-glot/zig-cdc) copies changes of the `directory` database on the HeatWave instance into Elasticsearch. One replica in namespace `zig-cdc`, strategy `Recreate`, no Service.
+
+| Piece | Where |
+|---|---|
+| Deployment, views and MySQL CA | zig-cdc-directory, `k8s/oke/` |
+| Namespace | `zig-cdc/namespace.yaml` |
+| Volume claim, state in the `zig-cdc` folder of the [shared volume](#shared-data-volume) | `shared-storage/zig-cdc.yaml` |
+| Database `directory` | firebase-cloud, `terraform/apps/cdc-directory.tf` |
+| MySQL user `directory-cdc`, password in the GSM secret `cdc-directory-repl-pass` | `terraform/06-mysql-apps/` |
+
+The views file is outside `k8s/oke/`, so `kubectl apply -k` refuses it. From the zig-cdc-directory checkout:
+
+```bash
+kubectl kustomize --load-restrictor LoadRestrictionsNone k8s/oke | kubectl apply -f -
+```
+
+Its two Secrets are created by hand. Neither command prints a value:
+
+```bash
+gcloud secrets versions access latest --secret=cdc-directory-repl-pass --project=firebase-cloud-491613 \
+  | kubectl -n zig-cdc create secret generic mysql-replication --from-file=password=/dev/stdin
+
+kubectl -n elasticsearch get secret elasticsearch-api-key-zig-cdc -o json \
+  | jq '{apiVersion: "v1", kind: "Secret", metadata: {name: .metadata.name, namespace: "zig-cdc"}, data: {"api-key": .data["api-key"]}}' \
+  | kubectl create -f -
+```
+
+- **Elasticsearch only through `https://elasticsearch.junaid.guru`.** The request with the API key is what wakes it (see [below](#elasticsearch-asleep-when-idle)). The in-cluster Service bypasses the wake.
+- **The binlog is kept for one hour.** A connector that was down for longer stops with MySQL error 1236 and has to take a new snapshot: scale it to 0, delete the two state files, leave the marker that makes it empty its own indices first, and scale it to 1. Without the marker it refuses an index that already holds documents.
+
+```bash
+kubectl -n zig-cdc scale deployment zig-cdc --replicas=0
+kubectl -n zig-cdc run reset --rm -i --restart=Never --image=docker.io/library/busybox:1.37 --overrides='{"spec":{"containers":[{"command":["sh","-c","rm /state/gtid_executed /state/schema_history && echo unfinished > /state/gtid_executed.snapshot && chown 1000:1000 /state/gtid_executed.snapshot"],"image":"docker.io/library/busybox:1.37","name":"reset","volumeMounts":[{"mountPath":"/state","name":"data","subPath":"zig-cdc"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"shared-data"}}]}}'
+kubectl -n zig-cdc scale deployment zig-cdc --replicas=1
+```
+
+- **It reads the whole binlog of the instance,** including every other app's changes, and filters on its side. A partial JSON update from any database stops it while `binlog_row_value_options` is `PARTIAL_JSON`, and so does a single row over 1 MiB (`CDC_EVENT_BYTES_MAX`).
+- **The CA certificate expires on 2029-12-01.** It is `k8s/oke/mysql-ca.pem` in zig-cdc-directory. A replaced HeatWave instance has a new one.
 
 ---
 

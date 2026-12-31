@@ -215,6 +215,7 @@ jobs:
       - name: Apply shared volume and claims
         run: |
           kubectl apply -f elasticsearch/namespace.yaml
+          kubectl apply -f zig-cdc/namespace.yaml
           kubectl apply -k shared-storage
           kubectl get pv
 

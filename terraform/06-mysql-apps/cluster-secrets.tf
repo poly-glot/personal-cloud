@@ -31,3 +31,15 @@ resource "google_secret_manager_secret_version" "db_admin_pass" {
   secret      = google_secret_manager_secret.db_admin_pass.id
   secret_data = var.mysql_admin_password
 }
+
+resource "google_secret_manager_secret" "cdc_directory_repl_pass" {
+  secret_id = "cdc-directory-repl-pass"
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_version" "cdc_directory_repl_pass" {
+  secret      = google_secret_manager_secret.cdc_directory_repl_pass.id
+  secret_data = random_password.directory_cdc.result
+}

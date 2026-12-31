@@ -33,6 +33,7 @@ jobs:
       - name: Apply shared storage
         run: |
           kubectl apply -f elasticsearch/namespace.yaml
+          kubectl apply -f zig-cdc/namespace.yaml
           kubectl apply -k shared-storage
 
       - name: Run Helm to setup traefik

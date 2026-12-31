@@ -6,3 +6,4 @@ resources:
   - kube-system.yaml
   - redis.yaml
   - ticketlist.yaml
+  - zig-cdc.yaml
