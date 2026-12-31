@@ -1,3 +1,9 @@
+locals {
+  kube_proxy_health_port = 10256
+  ticketd_nlb_port       = 19111
+  ticketd_node_ports     = [31137, 31542]
+}
+
 resource "oci_core_security_list" "private_subnet_sl" {
   compartment_id = var.compartment_ocid
   vcn_id         = module.vcn.vcn_id
@@ -57,8 +63,22 @@ resource "oci_core_security_list" "private_subnet_sl" {
     source_type = "CIDR_BLOCK"
     protocol    = "6"
     tcp_options {
-      min = 10256
-      max = 10256
+      min = local.kube_proxy_health_port
+      max = local.kube_proxy_health_port
+    }
+  }
+
+  dynamic "ingress_security_rules" {
+    for_each = local.ticketd_node_ports
+    content {
+      stateless   = false
+      source      = "10.0.0.0/24"
+      source_type = "CIDR_BLOCK"
+      protocol    = "6"
+      tcp_options {
+        min = ingress_security_rules.value
+        max = ingress_security_rules.value
+      }
     }
   }
 }
@@ -74,6 +94,20 @@ resource "oci_core_security_list" "public_subnet_sl" {
     destination      = "0.0.0.0/0"
     destination_type = "CIDR_BLOCK"
     protocol         = "all"
+  }
+
+  dynamic "egress_security_rules" {
+    for_each = concat(local.ticketd_node_ports, [local.kube_proxy_health_port])
+    content {
+      stateless        = false
+      destination      = "10.0.1.0/24"
+      destination_type = "CIDR_BLOCK"
+      protocol         = "6"
+      tcp_options {
+        min = egress_security_rules.value
+        max = egress_security_rules.value
+      }
+    }
   }
 
   ingress_security_rules {
@@ -146,6 +180,17 @@ resource "oci_core_security_list" "public_subnet_sl" {
     tcp_options {
       min = 32443
       max = 32443
+    }
+  }
+
+  ingress_security_rules {
+    stateless   = false
+    source      = "0.0.0.0/0"
+    source_type = "CIDR_BLOCK"
+    protocol    = "6"
+    tcp_options {
+      min = local.ticketd_nlb_port
+      max = local.ticketd_nlb_port
     }
   }
 }

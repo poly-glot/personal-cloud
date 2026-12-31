@@ -257,6 +257,29 @@ oci bv volume update --volume-id ocid1.volume.oc1.uk-london-1.abwgiljr2kc27d7wio
 
 ---
 
+## Security lists have two writers
+
+`junaid-public-subnet-sl` and `junaid-private-subnet-sl` are written by Terraform (`terraform/01-infrastructure/sg.tf`) and by OCI's cloud controller. The two `Service type=LoadBalancer` objects `ticketlist/ticketd-leader-nlb` and `ticketlist/ticketd-read-nlb` set `security-list-management-mode: All`, so the controller adds:
+
+| List | Direction | Peer | TCP ports |
+|---|---|---|---|
+| public | ingress | `0.0.0.0/0` | 19111 |
+| public | egress | `10.0.1.0/24` | 31137, 31542, 10256 |
+| private | ingress | `10.0.0.0/24` | 31137, 31542, 10256 |
+
+**Terraform owns the whole list, so every apply removes any rule `sg.tf` does not declare.** Both `terraform-infrastructure.yaml` and `kubernetes-upgrade.yaml` apply with `-auto-approve`. On 2026-12-31 an apply removed the controller's rules and both load balancers refused connections on 19111 for about two minutes, until the Services were re-synced. The controller restored the rules within ten seconds of a Service change:
+
+```bash
+for svc in ticketd-leader-nlb ticketd-read-nlb; do
+  kubectl -n ticketlist annotate svc "$svc" resync="$(date +%s)" --overwrite
+  kubectl -n ticketlist annotate svc "$svc" resync-
+done
+```
+
+**The node ports are declared in Terraform and must stay equal to the Services'.** `local.ticketd_node_ports` in `sg.tf` matches the `nodePort` of each Service in ticketlist-zigstore, `k8s/oke/services-nlb.yaml`: 31137 for the leader, 31542 for reads. Change both together. A new `Service type=LoadBalancer` with this mode needs its rules in `sg.tf` before the next apply.
+
+---
+
 ## ocirsecret recovery
 
 If ocirsecret is missing or stale, every fresh image pull from OCIR fails with `denied: Anonymous users are only allowed read access`.
