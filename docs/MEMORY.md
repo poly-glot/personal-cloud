@@ -224,7 +224,7 @@ The volume is `junaid-shared-data`, `ocid1.volume.oc1.uk-london-1.abwgiljr2kc27d
 
 ```bash
 oci bv volume create --compartment-id "$TENANCY" --availability-domain gRyn:UK-LONDON-1-AD-1 \
-  --display-name junaid-shared-data --size-in-gbs 150 --vpus-per-gb 0 --wait-for-state AVAILABLE
+  --display-name junaid-shared-data --size-in-gbs 150 --vpus-per-gb 10 --wait-for-state AVAILABLE
 ```
 
 **Growing it.** The claims have no StorageClass, so Kubernetes volume expansion is not available: grow the volume and the filesystem by hand. An OCI volume cannot be shrunk. These steps took it from 50 GB to 150 GB on 2026-12-31:
@@ -247,13 +247,26 @@ A claim cannot cross namespaces, so `shared-storage/` declares one PV and one PV
 - **One node only.** The volume attaches to one node at a time. A second node cannot run any of these pods while the first still does.
 - **To add a stateful pod:** pick a new folder name, mount `shared-data` with that `subPath`, and add a PV and PVC pair to `shared-storage/` if the namespace is new.
 
-**Performance.** The volume runs at 0 VPU (Lower Cost), which is 2 IOPS and 240 KB/s per GB: 300 IOPS and 36 MB/s for all four pods together. A 4 KB `fdatasync` in a ticketd pod took 29 ms (p50, 2026-12-31, when the volume was 50 GB) against the 1.7 to 2.1 ms ticketlist-zigstore records for its old 10 VPU volumes, so ticketd's write ceiling is far lower. The synthetic purchase journey, one buyer every five minutes, does not notice. A load test or a flash sale would. Raise the tier first; it is online and takes effect without restarting a pod:
+**Performance.** The volume has run at 10 VPU (Balanced) since 2026-12-31: 60 IOPS and 480 KB/s per GB, so 9,000 IOPS and 72 MB/s for all four pods together. It was created at 0 VPU (Lower Cost, 300 IOPS and 36 MB/s) and raised online, with about 3.5 minutes in `PROVISIONING`:
 
 ```bash
 oci bv volume update --volume-id ocid1.volume.oc1.uk-london-1.abwgiljr2kc27d7wiodxp6mh5uo3wlhlqmvzbrfzs2b2sg2ndetu74pr2oqa --vpus-per-gb 10
 ```
 
-10 VPU (Balanced) gives 9,000 IOPS. It costs nothing while boot and block storage stay under 200 GB: see the billing note in [free-tier facts](#oci-free-tier-facts-that-bit-me). The PVs keep saying `vpusPerGB: "0"`, because a PV's volume source is immutable.
+The PVs still say `volumeAttributes.vpusPerGB: "0"`, which no longer describes the real tier. A PV's volume source is immutable, so the manifests in `shared-storage/` are left as they are.
+
+Measured on 2026-12-31, at 10 VPU unless stated:
+
+| Measurement | Result |
+|---|---|
+| Random 4 KB read and write, direct I/O, queue depth 64 | 9,700 IOPS |
+| Random 4 KB read and write, queue depth 1 | 2,000 IOPS |
+| Sequential 1 GB with `dd`, direct I/O | write 85 MB/s, read 74 to 83 MB/s |
+| 4 KB `fdatasync` in a ticketd pod, p50 / p95 | 0.5 / 0.7 ms (29 ms p50 at 0 VPU and 50 GB) |
+| 4 KB `fdatasync` while 2.3 GB was copied in at 39 MB/s, p50 / p95 / max | 0.6 / 39 / 217 ms |
+| Elasticsearch 9.5.9, 2 GB index, cold page cache: first search / first kNN from scale-up | 27 / 41 s (32 / 61 s at 0 VPU) |
+
+Cost: the boot and shared volumes total 197 GB, inside the 200 GB allowance, and December's usage report charged performance units only on the GB above it, so the expected charge is £0 (see [free-tier facts](#oci-free-tier-facts-that-bit-me)). If they were charged on the whole volume, December's rate of £0.68 per 50 GB a month at 10 VPU gives about £2.04.
 
 ---
 
