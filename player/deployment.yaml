@@ -23,7 +23,7 @@ spec:
             - name: DATA_DIR
               value: /data
             - name: GOOGLE_FEDERATION_AUDIENCE
-              value: //iam.googleapis.com/projects/563789376070/locations/global/workloadIdentityPools/oke/providers/junaid-cluster
+              value: //iam.googleapis.com/projects/563789376070/locations/global/workloadIdentityPools/oke-cluster/providers/junaid-cluster
             - name: GOOGLE_FEDERATION_TOKEN_FILE
               value: /var/run/secrets/google/token
             - name: GOOGLE_SIGNER_EMAIL
@@ -94,6 +94,6 @@ spec:
           projected:
             sources:
               - serviceAccountToken:
-                  audience: //iam.googleapis.com/projects/563789376070/locations/global/workloadIdentityPools/oke/providers/junaid-cluster
+                  audience: //iam.googleapis.com/projects/563789376070/locations/global/workloadIdentityPools/oke-cluster/providers/junaid-cluster
                   expirationSeconds: 3600
                   path: token
