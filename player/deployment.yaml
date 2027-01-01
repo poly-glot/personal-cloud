@@ -41,7 +41,7 @@ spec:
               value: Player
             - name: UPLOAD_BUCKET
               value: firebase-cloud-491613-player-data
-          image: ghcr.io/poly-glot/kids-player-server:latest
+          image: ghcr.io/poly-glot/kids-player-server:de5b945
           livenessProbe:
             httpGet:
               path: /health
