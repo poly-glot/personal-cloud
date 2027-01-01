@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: player
+  name: player
+  namespace: player
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: player
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: player
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - env:
+            - name: DATA_DIR
+              value: /data
+            - name: GOOGLE_FEDERATION_AUDIENCE
+              value: //iam.googleapis.com/projects/563789376070/locations/global/workloadIdentityPools/oke/providers/junaid-cluster
+            - name: GOOGLE_FEDERATION_TOKEN_FILE
+              value: /var/run/secrets/google/token
+            - name: GOOGLE_SIGNER_EMAIL
+              value: player-runtime@firebase-cloud-491613.iam.gserviceaccount.com
+            - name: MAX_UPLOAD_MB
+              value: "1024"
+            - name: PANEL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: PANEL_PASSWORD
+                  name: player-panel
+            - name: SECURE_COOKIES
+              value: "true"
+            - name: SERVER_NAME
+              value: Player
+            - name: UPLOAD_BUCKET
+              value: firebase-cloud-491613-player-data
+          image: ghcr.io/poly-glot/kids-player-server:latest
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+          name: player
+          ports:
+            - containerPort: 9330
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+          resources:
+            limits:
+              memory: 1Gi
+            requests:
+              cpu: 50m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          startupProbe:
+            failureThreshold: 60
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 1
+          volumeMounts:
+            - mountPath: /data
+              name: data
+            - mountPath: /var/run/secrets/google
+              name: google-token
+              readOnly: true
+      securityContext:
+        fsGroup: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: player
+      volumes:
+        - emptyDir: {}
+          name: data
+        - name: google-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: //iam.googleapis.com/projects/563789376070/locations/global/workloadIdentityPools/oke/providers/junaid-cluster
+                  expirationSeconds: 3600
+                  path: token

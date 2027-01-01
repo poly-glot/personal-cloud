@@ -1,0 +1,49 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt
+  name: player
+  namespace: player
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: player.junaid.guru
+      http:
+        paths:
+          - backend:
+              service:
+                name: player
+                port:
+                  number: 80
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - player.junaid.guru
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt
+  name: player-oci
+  namespace: player
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: player-oci.junaid.guru
+      http:
+        paths:
+          - backend:
+              service:
+                name: player
+                port:
+                  number: 80
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - player-oci.junaid.guru
