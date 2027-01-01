@@ -556,3 +556,15 @@ Stale MySQL admin creds live in GSM as `db-admin-user` / `db-admin-pass`. OCI tf
 - **NAT gateways**: free. Multiple stale gateways from old `oke-vcn-quick-*` VCNs are harmless cost-wise.
 - **OCI auth tokens**: 2 per user max. Check quota before generating.
 - **Customer Secret Keys** (S3-compat for OCI Object Storage): also 2 per user max. Used for terraform tfstate backend.
+
+---
+
+## Player
+
+A small Swift web server for the kids' videos, in `player/`, served at player.junaid.guru and player-oci.junaid.guru.
+
+- It has no persistent volume. Videos live in the Google Cloud Storage bucket `firebase-cloud-491613-player-data`; `/data` is scratch space that empties on every restart.
+- The pod signs in to Google with its service-account token. Google trusts the cluster's service-account signing key, whose public half is stored in the firebase-cloud repo at `terraform/apps/oke-jwks.json`. If the key ever changes, refresh that file from `kubectl get --raw /openid/v1/jwks`.
+- The `player-panel` secret (key `PANEL_PASSWORD`) is made by hand, is not in git, and must exist before the pod can start. Create the namespace first: `kubectl apply -f player/namespace.yaml`.
+- Apply: `kubectl apply -k player`
+- New image: `kubectl -n player set image deployment/player player=ghcr.io/poly-glot/kids-player-server:<sha>`. Applying the folder again puts the image back to the tag in `player/deployment.yaml`.
